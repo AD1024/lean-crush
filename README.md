@@ -4,7 +4,9 @@ This branch contains the evaluation artifact for the Lean Crush paper. This guid
 sets up an Ubuntu environment, runs the experiments, and locates the outputs
 corresponding to the paper's evaluation figures and tables.
 
-The artifact release is tagged **`tacas-ae`**. For general usage and extension APIs, see the
+**Applying for the following badges:** Available, Functional and Reusable.
+
+The artifact release is tagged **`tacas-ae`**. For general usage and extension APIs (reusability), see the
 [Lean Crush manual](https://ad1024.github.io/lean-crush/) (Note: it is still WIP).
 
 Archived artifact on Zenodo: [10.5281/zenodo.23456989](https://doi.org/10.5281/zenodo.23456989).
