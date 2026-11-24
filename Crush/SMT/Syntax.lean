@@ -107,4 +107,15 @@ def Term.symbApp (s : String) (args : Array Term) : Term := .app (.symb s) args
 /-- Convenience: a nullary symbol reference. -/
 def Term.const (s : String) : Term := .app (.symb s) #[]
 
+/-- Whether `t` mentions the symbol `name`, including in patterns. -/
+partial def Term.mentions (name : String) : Term → Bool
+  | .app (.symb s) args => s == name || args.any (Term.mentions name)
+  | .app _ args => args.any (Term.mentions name)
+  | .letE bindings body => bindings.any (·.2.mentions name) || body.mentions name
+  | .forallE _ body | .existsE _ body | .lam _ body => body.mentions name
+  | .annot t attrs => t.mentions name || attrs.any fun
+      | .pattern ps => ps.any (Term.mentions name)
+      | _ => false
+  | .lit _ | .bvar _ => false
+
 end Crush.SMT

@@ -152,7 +152,10 @@ run_meta do
     let mut sizes := #[]
     for depth in [6, 12] do
       let (size, output) ← additions (← doublings n depth (sumWith (mkApp2 (mkConst ``nested))))
-      unless (output.splitOn s!"(+ let_{depth} (+ n_0 1))").length == 2 do
+      -- The `depth`-th `let` binds `v{depth}`.
+      let names := (output.splitOn "(let ((").drop 1 |>.map fun s => (s.takeWhile (· != ' ')).toString
+      let some vDepth := names[depth - 1]? | throwError "missing `let` bindings: {output}"
+      unless (output.splitOn s!"(+ {vDepth} (+ n_").length == 2 do
         throwError "the lowering did not receive `v{depth}` as its `let` variable: {output}"
       sizes := sizes.push size
     unless sizes == #[sizes[0]!, sizes[0]! + 6] do

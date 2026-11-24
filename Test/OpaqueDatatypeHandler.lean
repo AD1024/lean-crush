@@ -23,7 +23,7 @@ def translateSlotSort : SortHandler := fun ctx => do
   let .lit (.natVal width) := (← Meta.whnf n) | return none
   let name ← ctx.declare s!"slot-sort-{width}" s!"Slot{width}" fun name =>
     return #[.declSort name 0]
-  return some (.app (.symb name) #[])
+  return some (.full (.app (.symb name) #[]))
 
 structure Holder where
   slot : Slot 5

@@ -185,6 +185,13 @@ theorem eq_iff_of_bits {w : Nat} (A B : BitVec w) (a b : Nat → Bool)
     intro k hk
     rw [ha k hk, hb k hk, h k hk]
 
+/-! ## Equal bits -/
+
+/-- Replay lemma for steps whose sides have the same bits, such as `extract` and `concat`. -/
+theorem eq_of_bits {w : Nat} (L R : BitVec w) (a : Nat → Bool)
+    (hl : ∀ k, k < w → L.getLsbD k = a k) (hr : ∀ k, k < w → R.getLsbD k = a k) : L = R :=
+  BitVec.eq_of_getLsbD_eq fun k hk => (hl k hk).trans (hr k hk).symm
+
 /-! Conjunctions `c₀ ∧ (c₁ ∧ … cₙ₋₁)` as bounded `∀`. -/
 
 theorem conj_last {c : Prop} {P : Nat → Prop} {i : Nat} (h : c ↔ P i) :
@@ -295,5 +302,19 @@ theorem getLsbD_not' {w : Nat} (x : BitVec w) (i : Nat) (h : i < w) :
     (BitVec.not x).getLsbD i = !x.getLsbD i := by
   show (~~~x).getLsbD i = _
   simp [h]
+
+theorem getLsbD_extractLsb_of_lt {w : Nat} (hi lo : Nat) (x : BitVec w) (i : Nat)
+    (h : i < hi - lo + 1) : (BitVec.extractLsb hi lo x).getLsbD i = x.getLsbD (lo + i) := by
+  simp [h]
+
+theorem getLsbD_append_of_lt {n m : Nat} (x : BitVec n) (y : BitVec m) (i : Nat)
+    (h : i < m) : (BitVec.append x y).getLsbD i = y.getLsbD i := by
+  show (x ++ y).getLsbD i = _
+  rw [BitVec.getLsbD_append, ite_eq_left h]
+
+theorem getLsbD_append_of_ge {n m : Nat} (x : BitVec n) (y : BitVec m) (i : Nat)
+    (h : m ≤ i) : (BitVec.append x y).getLsbD i = x.getLsbD (i - m) := by
+  show (x ++ y).getLsbD i = _
+  rw [BitVec.getLsbD_append, ite_eq_right (Nat.not_lt.mpr h)]
 
 end Crush.Alethe.BitBlast

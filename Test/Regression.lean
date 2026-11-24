@@ -404,6 +404,81 @@ elab "finproj0% " t:ident : term => do
 theorem primitive_projection_opaque (p : FinPt) (h : (finproj0% p) = 3) :
     p.x = 3 := by crush
 
+/-- A structure encoded as SMT `Int` by a sort handler. -/
+structure Wrapped where
+  x : Int
+
+@[crush_translate_sort]
+def wrappedSort : Crush.SortHandler := fun ctx => do
+  let .const ``Wrapped _ := ctx.fn | return none
+  return some (.full (.app (.symb "Int") #[]))
+
+@[crush_lower Wrapped.x]
+def lowerWrappedX : Crush.LoweringHandler := fun ctx => do
+  let #[w] := ctx.args | return none
+  return some (← ctx.emitTerm w)
+
+elab "wrappedProj0% " t:ident : term => do
+  let e ← elabTerm t none
+  return Expr.proj ``Wrapped 0 e
+
+-- A primitive projection reaches the projection function's registered lowering.
+theorem primitive_projection_lowering (w : Wrapped) (h : w.x = 3) :
+    (wrappedProj0% w) + 0 = 3 := by crush
+
+/-- Encoded as SMT `Int`, with no lowering for its projection. -/
+structure Boxed where
+  x : Int
+
+@[crush_translate_sort]
+def boxedSort : Crush.SortHandler := fun ctx => do
+  let .const ``Boxed _ := ctx.fn | return none
+  return some (.full (.app (.symb "Int") #[]))
+
+elab "boxedProj0% " t:ident : term => do
+  let e ← elabTerm t none
+  return Expr.proj ``Boxed 0 e
+
+-- Without the datatype sort there is no selector; the projection is uninterpreted.
+theorem projection_without_datatype_sort (b : Boxed) :
+    b.x + 0 = (boxedProj0% b) := by crush
+
+/-- A `Nat` field, in a structure that a sort handler encodes as its field. -/
+structure BoxedNat where
+  x : Nat
+
+-- Sharing `Nat`'s encoding makes a box's value a nonnegative `Int`.
+@[crush_translate_sort]
+def boxedNatSort : Crush.SortHandler := fun ctx => do
+  let .const ``BoxedNat _ := ctx.fn | return none
+  return some (.sameAs (mkConst ``Nat))
+
+@[crush_lower BoxedNat.x]
+def lowerBoxedNatX : Crush.LoweringHandler := fun ctx => do
+  let #[b] := ctx.args | return none
+  return some (← ctx.emitTerm b)
+
+-- Neither `BoxedNat`'s selectors nor its `wf` predicate apply to the handler's sort, for a
+-- constant, a binder, or a field; `Nat`'s guard does.
+theorem handled_sort_without_datatype_validity (b : BoxedNat) : b.x + 0 = b.x := by crush
+
+theorem handled_sort_binder (f : BoxedNat → Int) (h : ∀ b : BoxedNat, f b = b.x)
+    (b : BoxedNat) : f b = b.x := by crush
+
+structure BoxedNatPair where
+  left : BoxedNat
+  right : Nat
+
+theorem handled_sort_field (p : BoxedNatPair) (h : p.right = 3) :
+    p.left.x + p.right = p.left.x + 3 := by crush
+
+-- Every box's value casts to a nonnegative integer, which holds of the guarded binder only.
+/-- error: crush: could not prove the goal -/
+#guard_msgs(error, substring := true) in
+example : False := by
+  have h : ∀ b : BoxedNat, (0 : Int) ≤ (b.x : Int) := fun b => Int.natCast_nonneg b.x
+  crush
+
 theorem exists_eta (p : Int → Prop) (h : p 3) : Exists p := by crush
 
 /-- error: crush: could not prove the goal -/

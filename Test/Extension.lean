@@ -106,6 +106,21 @@ crush_map Int.natAbs => "abs"
 theorem sugar_handler_congruence (a b : Int) (h : a = b) :
     Int.natAbs a = Int.natAbs b := by crush
 
+-- Inside a namespace the sugar names the namespace's constant, as any reference would.
+namespace SugarScope
+
+opaque plus : Int → Int → Int
+
+crush_map plus => "+"
+
+theorem namespaced_sugar_fires (a b : Int) : plus a b = a + b := by crush
+
+end SugarScope
+
+/-- error: Unknown constant `noSuchConstant` -/
+#guard_msgs(error, substring := true) in
+crush_map noSuchConstant => "+"
+
 /-! ## The `crush_map_sort` sugar runs on the sort-handler path
 
 `MappedInt` is representation-isomorphic to `Int`. Mapping its sort to SMT `Int`
@@ -176,7 +191,7 @@ def translateIndexedIntSort : SortHandler := fun ctx => do
   let .const ``IndexedInt _ := ctx.fn
     | return none
   let #[_] := ctx.args | return none
-  return some (.app (.symb "Int") #[])
+  return some (.full (.app (.symb "Int") #[]))
 
 @[crush_lower_result IndexedInt]
 def lowerIndexedInt : LoweringHandler := fun ctx => do
@@ -211,7 +226,7 @@ def aliasedValue (a : AliasedInt) : Int := a.contents
 @[crush_translate_sort]
 def translateAliasedIntSort : SortHandler := fun ctx => do
   let .const ``AliasedInt _ := ctx.fn | return none
-  return some (.app (.symb "Int") #[])
+  return some (.full (.app (.symb "Int") #[]))
 
 @[crush_lower aliasedValue]
 def lowerAliasedValue : LoweringHandler := fun ctx => do
@@ -220,4 +235,12 @@ def lowerAliasedValue : LoweringHandler := fun ctx => do
 
 theorem alias_sort_handler_fires (a : AliasedInt) (h : aliasedValue a = 0) :
     aliasedValue a + 1 = 1 := by
+  crush
+
+elab "aliasedContents% " t:ident : term => do
+  return Lean.Expr.proj ``BoxedInt 0 (← Lean.Elab.Term.elabTerm t none)
+
+-- The alias is an SMT `Int`, so `BoxedInt`'s selector does not apply to its projection.
+theorem alias_primitive_projection (a : AliasedInt) :
+    (aliasedContents% a) + 0 = (aliasedContents% a) := by
   crush

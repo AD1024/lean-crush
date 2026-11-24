@@ -112,6 +112,9 @@ Use `register_lowering term` for structural argument and type checks, or a full
 
 `crush_map_sort` maps a Lean type constructor to an existing nullary SMT sort.
 The Lean type and SMT sort must represent the same values.
+It gives a `.full` encoding, which crush refuses for an alias whose normal form
+already uses that sort, such as an alias of `Int` mapped to `Int`; a sort
+handler returning `.sameAs` shares the normal form's encoding instead.
 For example, a one-field structure over `Int` is representation-isomorphic to
 SMT `Int`; its projection and operation can then use identity and arithmetic
 lowerings:
@@ -150,6 +153,8 @@ chooses the operation applied to already translated values.
 After mapping a custom type to `Int`, its constructors, projections, and
 operations still need compatible term lowerings as the example demonstrates.
 
+Both commands resolve the Lean constant where they are written, so the current
+namespace and `open` declarations apply, and an unknown name is an error.
 The target is emitted verbatim and is not declared.
 These commands are therefore appropriate only for solver theory symbols or
 sorts already declared elsewhere.
@@ -192,7 +197,8 @@ There are three registration kinds:
   registers a `crush_lower_result` handler indexed by the type-family head.
   The right-hand side still produces an SMT term for the original expression.
 * `register_lowering sort` matches the Lean type being translated and registers
-  a `crush_translate_sort` handler. Its right-hand side produces an SMT sort.
+  a `crush_translate_sort` handler. Its right-hand side produces an SMT sort,
+  which is a `.full` encoding, or a `SortEncoding`.
 
 At the root, use a constant such as `Int` or an application such as
 `(loweringAddThree (term x))`. Within an application:
@@ -423,17 +429,49 @@ tag := "extending-sorts"
 
 `@[crush_translate_sort]` is the sort-level counterpart to
 `@[crush_translate]`.
-It can inspect type arguments and recursively translate them with
-`ctx.emitSort`.
-
+It can inspect type arguments and look up their sorts with `ctx.emitSort`.
 Use `crush_map_sort` when a monomorphic Lean type always maps to one existing
 nullary SMT sort.
 Use a sort handler when the target sort depends on Lean type arguments, needs
 guards, or requires declarations.
 
+A sort handler returns the encoding it chooses, a `SortEncoding`:
+
+* `.sameAs T` encodes the type exactly as `T`: the same sort and the same
+  validity predicate, so the values of the two types correspond one to one.
+  An alias can delegate to its definition this way, and a one-field wrapper
+  to its field.
+* `.full s` declares that every value of the SMT sort `s` stands for a value of
+  the type, as `crush_map_sort` does. A sort built from a type with a validity
+  predicate is not full: `(Array Int Int)` has arrays that no map with `Nat`
+  values gives. `Crush.needsWFGuard T` tells whether `T` has such a predicate.
+* `.totalMap key value lookup` declares that `m ↦ lookup m` matches the values
+  of the type one to one with the functions `key → value`. crush encodes the
+  type as `(Array ⟦key⟧ ⟦value⟧)`, where `select a k` reads `lookup m k`, and
+  adds the validity predicate itself.
+
+`ctx.emitSort` only looks a sort up, so the result decides the encoding.
+A type that a sort handler claims gets none of its built-in encoding: no
+selectors, constructors, or validity predicate of its own.
+
+Lean passes values between definitionally equal types, including types that
+differ only in an argument such as `Key LeftTag` and `Key RightTag` when both tags
+unfold to `Unit`. Operations read values in the encoding of the type they expect.
+crush therefore refuses an encoding that gives a sort used by a definitionally
+equal type a different meaning: `.full Int` for an alias of `Nat`, because
+built-in operations would read its values as natural numbers, or the same new
+sort for two aliases of `Nat`. `define-sort` synonyms are expanded first. Two
+written forms of one type that should share an encoding can return `.sameAs`
+the same type.
+
 A total Lean map is exactly the model provided by SMT Array theory.
-The sort handler maps `TotalMap key value` to `(Array key value)`, while term
-handlers map lookup and update to `select` and `store`.
+The sort rule encodes `TotalMap key value` with `.totalMap`, and term handlers
+map lookup and update to `select` and `store`.
+When keys or values need a guard, as `Nat` does, a valid array holds a valid
+value at every Lean key and one fixed padding value at every other key, so
+each map has exactly one array.
+Two encodings of definitionally equal types share a sort only when their keys,
+values and lookups agree.
 
 In a sort rule, `(smt| ...)` constructs an `SMT.SSort` and `$key` splices a
 sort. This also works in helpers with an expected `SMT.SSort` type, including
@@ -459,21 +497,29 @@ def set {κ ν : Type} [DecidableEq κ]
 
 end TotalMap
 
+def totalMapLookup (key value : Lean.Expr) : Lean.Expr :=
+  Lean.mkApp2 (Lean.mkConst ``TotalMap.get) key value
+
 register_lowering sort <<
-  (TotalMap (sort key) (sort value)) =>
-    (smt| (Array $key $value))
+  (TotalMap key value) =>
+    let lookup := totalMapLookup key value
+    SortEncoding.totalMap key value lookup
 >>
+
+-- Whether `TotalMap key value` uses this encoding.
+def totalMapEncoded (key value : Lean.Expr) :
+    TranslateM Bool := do
+  let map :=
+    Lean.mkApp2 (Lean.mkConst ``TotalMap) key value
+  let lookup := totalMapLookup key value
+  return (← totalMapEncoding? map lookup).isSome
 
 @[crush_lower TotalMap.get]
 def translateTotalMapGet :
     TranslationHandler := fun ctx => do
   let #[keyTy, valueTy, map, key] := ctx.args
     | return none
-  let mapSort ← ctx.emitSort (← Lean.Meta.inferType map)
-  let keySort ← ctx.emitSort keyTy
-  let valueSort ← ctx.emitSort valueTy
-  unless mapSort ==
-      .app (.symb "Array") #[keySort, valueSort] do
+  unless ← totalMapEncoded keyTy valueTy do
     return none
   let smap ← ctx.emitTerm map
   let skey ← ctx.emitTerm key
@@ -484,11 +530,7 @@ def translateTotalMapSet :
     TranslationHandler := fun ctx => do
   let #[keyTy, valueTy, _, map, key, value] := ctx.args
     | return none
-  let mapSort ← ctx.emitSort (← Lean.Meta.inferType map)
-  let keySort ← ctx.emitSort keyTy
-  let valueSort ← ctx.emitSort valueTy
-  unless mapSort ==
-      .app (.symb "Array") #[keySort, valueSort] do
+  unless ← totalMapEncoded keyTy valueTy do
     return none
   let smap ← ctx.emitTerm map
   let skey ← ctx.emitTerm key
@@ -498,11 +540,23 @@ def translateTotalMapSet :
 example (m : TotalMap Int Int) (k value : Int) :
     TotalMap.get (TotalMap.set m k value) k = value := by
   crush
+
+example (m : TotalMap Nat Int) (k j : Nat) (value : Int)
+    (h : k ≠ j) :
+    TotalMap.get (TotalMap.set m k value) j =
+      TotalMap.get m j := by
+  crush
 ```
 
 Operation lowerings must agree with the selected representation.
-They should return `none` when the operand's type or another sort handler's
-representation does not match their encoding.
+`totalMapEncoding? ty lookup` confirms that `ty` uses a total-map encoding with
+that lookup and returns its key and value sorts, key guard and padding value.
+Given valid inputs, a lowering must build a valid array: a valid value at every
+Lean key and the padding value at every other key. `select`, and `store` at a
+Lean key with a valid value, meet this. A constant array meets it only when
+every SMT key stands for a Lean key or the constant is the padding value.
+A map whose value type contains the map itself, such as a tree whose children
+are a `TotalMap Nat Tree`, makes that datatype opaque.
 
 # Extending Finite Arrays
 %%%

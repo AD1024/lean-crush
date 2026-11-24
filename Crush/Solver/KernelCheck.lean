@@ -410,6 +410,8 @@ private partial def checkGeneratedDeclaration (baseline current : Environment)
   for dependency in value.getUsedConstants do
     checked ← checkGeneratedDeclaration baseline current trustBvDecide trustNativeDecide
       dependency checked visiting
+  -- A kernel check cannot be interrupted, so the heartbeat limit is tested between them.
+  Core.checkSystem "crush"
   kernelCheckExpected current {} type value s!"generated declaration `{name}`"
   return checked.insert name
 
@@ -438,6 +440,7 @@ def kernelCheckProofWithParams (snapshot : KernelCheckSnapshot) (params : Array 
   let nativeChecked ←
     ensureNativeAxiomClosure snapshot "reconstructed goal type" closedExpected {}
   discard <| ensureNativeAxiomClosure snapshot "reconstructed proof" closedProof nativeChecked
+  Core.checkSystem "crush"
   kernelCheckExpected current {} closedExpected closedProof "reconstructed proof"
   return proof
 

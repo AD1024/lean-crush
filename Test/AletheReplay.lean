@@ -381,8 +381,25 @@ theorem alethe_distinct (x y z : Int)
     x ≠ z := by
   crush
 
+-- Bit-blasted `extract` and `concat` steps over nested product bits.
+theorem alethe_bitvec_masked_product (x y : BitVec 3) :
+    (x * y) &&& 1 = (x &&& 1) * (y &&& 1) := by
+  crush
+
+-- A `trans` step whose premises state the carrier `BitVec 3` in different forms.
+theorem alethe_bitvec_xor_and_sum (x y : BitVec 3) :
+    (x ^^^ y) + 2#3 * (x &&& y) = x + y := by
+  crush
+
+-- A carry chain: `Prop`-level xor steps and wide clauses. (The 64-bit version also
+-- replays, in minutes.)
+theorem alethe_bitvec_sum_16 (x y : BitVec 16) (h : x + y = 0#16) : y + x = 0#16 := by
+  crush
+
+
 #eval show Lean.CoreM Unit from do
   for theoremName in [``alethe_bitvec_negation, ``alethe_bitvec_bitwise,
+      ``alethe_bitvec_masked_product, ``alethe_bitvec_xor_and_sum, ``alethe_bitvec_sum_16,
       ``alethe_bitvec_unsigned_division, ``alethe_bitvec_unsigned_remainder,
       ``alethe_bitvec_signed_division, ``alethe_bitvec_signed_remainder,
       ``alethe_bitvec_unsigned_order, ``alethe_bitvec_signed_order,
@@ -467,6 +484,25 @@ theorem forall_inst_falls_back (f : Int → Int) (h : ∀ x, f x = 0) : f 5 = 0 
 /-- info: 'forall_inst_falls_back' does not depend on any axioms -/
 #guard_msgs in
 #print axioms forall_inst_falls_back
+
+-- Replaying this 32-bit sum's certificate is slow. Replay gets half of the heartbeats, so
+-- the finisher ladder still proves the goal with the rest.
+theorem bitvec_sum_budget_falls_back (x y : BitVec 32) (h : x + y = 0#32) :
+    y + x = 0#32 := by
+  crush
+
+/-- info: 'bitvec_sum_budget_falls_back' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms bitvec_sum_budget_falls_back
+
+-- At 16 bits replay finishes, but the kernel check of its proof exhausts replay's half of
+-- the heartbeats. Heartbeat counts are deterministic, but a change to replay can move them.
+/-- [crush.result] alethe replay: declined (replay-exception: final validation: -/
+#guard_msgs(trace, substring := true) in
+set_option trace.crush.result true in
+theorem bitvec_sum_validation_falls_back (x y : BitVec 16) (h : x + y = 0#16) :
+    y + x = 0#16 := by
+  crush
 
 end Declines
 

@@ -7,6 +7,7 @@ import Crush.Translation.Instantiate
 import Crush.Translation.Translate
 import Crush.Translation.DefaultLowerings
 import Crush.Util.Profile
+import Crush.Util.Budget
 import Crush.Solver.Process
 import Crush.Solver.KernelCheck
 import Crush.Solver.Reconstruct
@@ -382,6 +383,15 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
     -- `byContradiction` gives us `¬G` as a hypothesis and `False` as the goal.
     let goalType ← instantiateMVars (← goal.getType)
     let negGoal ← mkAppM ``Not #[goalType]
+    let decline (failure : Alethe.ReplayFailure) : TacticM ProofReplayAttempt := do
+      trace[crush.result] "alethe replay: declined ({failure.toMessageData})"
+      restoreState saved
+      return .declined (some failure)
+    -- With a fallback after replay, replay and the kernel check of its proof together get
+    -- half of the heartbeats left.
+    let budgeted (action : TacticM ProofReplayAttempt) :=
+      if cfg.reconstruct == .alethe then action else withHalfHeartbeats action
+    budgeted do
     let replayed : Except Alethe.ReplayFailure Expr ← tryCatchRuntimeEx (do
       withLocalDeclD `hneg negGoal fun hneg => do
         -- Map each `crush_fact_<n>` assumption to a Lean proof: a real hypothesis for an
@@ -400,15 +410,12 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
         | .ok falseProof => return .ok (← mkLambdaFVars #[hneg] falseProof)
         | .error failure => return .error failure
     ) fun e => do
-      let detail ← e.toMessageData.toString
+      let detail ← (← addMessageContext e.toMessageData).toString
       pure (.error {
         kind := .replayException
         detail } : Except Alethe.ReplayFailure Expr)
     match replayed with
-    | .error failure =>
-      trace[crush.result] "alethe replay: declined ({failure.toMessageData})"
-      restoreState saved
-      return .declined (some failure)
+    | .error failure => decline failure
     | .ok lam =>
       tryCatchRuntimeEx (do
         -- Assemble `byContradiction (fun hneg => falseProof)` and hand it to the kernel.
@@ -416,13 +423,10 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
         goal.assign (← kernelCheckProof snapshot goalType pf)
         return .success certificate
       ) fun e => do
-        let detail ← e.toMessageData.toString
-        let failure : Alethe.ReplayFailure := {
-          kind := .kernelReject
-          detail }
-        trace[crush.result] "alethe replay: declined ({failure.toMessageData})"
-        restoreState saved
-        return .declined (some failure)
+        -- Running out of heartbeats is not the kernel refusing the proof.
+        let kind := if e.isRuntime then .replayException else .kernelReject
+        let detail ← (← addMessageContext e.toMessageData).toString
+        decline { kind, detail := s!"final validation: {detail}" }
 
 /-- Close a goal that is already one of the selected facts.
 

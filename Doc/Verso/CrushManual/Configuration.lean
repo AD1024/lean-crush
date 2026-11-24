@@ -128,6 +128,10 @@ unsuccessful searches still cost time.
 Use `"auto"` for ordinary checked proofs. `"core"` uses Z3 or cvc5's unsat
 core and Lean finishers; Bitwuzla supplies neither a core nor a certificate, so
 reconstruction then starts from every asserted fact.
+Under `"auto"`, Alethe replay and the kernel check of its proof may together
+use half of the heartbeats left, so the finishers still have the rest when
+replay is slow; `"alethe"` gives replay all of them. The limit is tested
+between kernel checks, not during one.
 The option is ignored under `crush.trust "trust"`.
 
 The configuration also decides what the solver is asked for.

@@ -89,6 +89,44 @@ structure RegistryCache where
   hasResult       : Option Bool := none
   deriving Inhabited
 
+/-- The encoding a sort handler chooses for a Lean type. -/
+inductive SortEncoding where
+  /-- Encode the type exactly as `ty`: the same sort and the same validity predicate. -/
+  | sameAs (ty : Expr)
+  /-- Encode the type as `sort`, every value of which must stand for a value of the type. -/
+  | full (sort : SMT.SSort)
+  /-- Encode a type whose values `m` correspond one-to-one to the functions `lookup m` as
+      `(Array key value)`, where `select a k` reads `lookup m k`. Crush adds the guard. -/
+  | totalMap (key value lookup : Expr)
+  deriving Inhabited
+
+/-- Whose encoding the values of a type use. -/
+inductive EncodingOwner where
+  /-- Crush's built-in encoding of the normal form `nf`. -/
+  | builtin (nf : Expr)
+  /-- A sort handler's `.full` encoding of `ty`. -/
+  | handler (ty : Expr)
+  /-- A `.totalMap` encoding: its lookup and the owners of its key and value encodings. -/
+  | totalMap (lookup : Expr) (key value : EncodingOwner)
+  deriving BEq, Inhabited
+
+/-- The array encoding of total maps from one key encoding to one value encoding. -/
+structure TotalMapEncoding where
+  keySort : SMT.SSort
+  valueSort : SMT.SSort
+  /-- The validity predicate, when some arrays stand for no map. -/
+  wf? : Option String := none
+  /-- The value every valid array holds at keys that stand for no Lean key. -/
+  pad? : Option String := none
+  deriving Inhabited
+
+/-- A sort handler's encoding of a type, resolved. -/
+structure SortClaim where
+  sort : SMT.SSort
+  encoding : SortEncoding
+  owner : EncodingOwner
+  deriving Inhabited
+
 /-- The value of an SMT `let` variable in scope. -/
 structure LetValue where
   /-- The value as written; it may mention enclosing `let` variables. -/
@@ -172,6 +210,30 @@ structure TranslateState where
   letValues : Std.HashMap FVarId LetValue := {}
   /-- Captured `let` variables opened (`openLet`) by the handler running now. -/
   openedCaptured : Array FVarId := #[]
+  /-- Each type offered to the sort handlers, with the resolved claim, or `none` when every
+      handler declined. -/
+  sortClaims : Std.HashMap Expr (Option SortClaim) := {}
+  /-- Types whose sort handlers are running. -/
+  claimsInProgress : Array Expr := #[]
+  /-- For each synonym-expanded sort (printed), the types encoded as it and their owners.
+      Lean passes values between definitionally equal types, so their owners must agree. -/
+  encodingsBySort : Std.HashMap String (Array (Expr × EncodingOwner)) := {}
+  /-- Datatype sorts whose declaration is in progress: reserved, but not yet emitted. -/
+  datatypesInProgress : Std.HashSet String := {}
+  /-- For each datatype or finite-array sort: the instance that declared it, and the sorts
+      and owners of its fields or element (`none` for proof fields). -/
+  sharedComponents : Std.HashMap String (Expr × Array (SMT.SSort × Option EncodingOwner)) := {}
+  /-- Instances (after `whnf`) checked to encode their components like the declaring instance
+      of their datatype or finite-array sort, and that sort. -/
+  sharedInstances : Std.HashMap Expr String := {}
+  /-- Types whose encodings `resolveEncoding` has resolved. -/
+  resolvedEncodings : Std.HashSet Expr := {}
+  /-- Total-map encodings declared so far, one per key and value sorts and agreeing owners. -/
+  totalMaps : Array (SMT.SSort × SMT.SSort × EncodingOwner × EncodingOwner × TotalMapEncoding) := #[]
+  /-- The `define-sort` synonyms emitted so far: arity and body. -/
+  sortSynonyms : Std.HashMap String (Nat × SMT.SSort) := {}
+  /-- Sort symbols in claimed sorts, which a later synonym would reinterpret. -/
+  claimedSortSymbols : Std.HashSet String := {}
   deriving Inhabited
 
 /-- The translation monad. `MetaM` at the bottom gives us `whnf`, unification,
@@ -235,8 +297,32 @@ def recordEncodingEvidence (expected proof : Expr) : TranslateM Bool := do
   return true
 
 /-- Emit a command into the running script. -/
-def emitCommand (c : SMT.Command) : TranslateM Unit :=
+def emitCommand (c : SMT.Command) : TranslateM Unit := do
+  if let .defSort name params body := c then
+    if (← get).claimedSortSymbols.contains name then
+      throwError "crush: a sort handler used the SMT sort `{name}` before its `define-sort`."
+    modify fun s => { s with sortSynonyms := s.sortSynonyms.insert name (params.size, body) }
   modify fun s => { s with commands := s.commands.push c }
+
+/-- `s` with the `define-sort` synonyms emitted so far expanded, or `none` if the expansion
+does not finish within a fixed depth. -/
+partial def resolveSort (s : SSort) : TranslateM (Option SSort) := do
+  let synonyms := (← get).sortSynonyms
+  let rec go (fuel : Nat) : SSort → Option SSort
+    | .app id args => do
+      let args ← args.mapM (go fuel)
+      let .symb name := id | return .app id args
+      let some (arity, body) := synonyms[name]? | return .app id args
+      unless args.size == arity do return .app id args
+      let fuel + 1 := fuel | none
+      go fuel (instantiate body args)
+    | s => some s
+  return go 32 s
+where
+  instantiate (body : SSort) (args : Array SSort) : SSort :=
+    match body with
+    | .bvar i => args[i]?.getD body
+    | .app id nested => .app id (nested.map (instantiate · args))
 
 private def sanitizeSymbol (s : String) : String :=
   -- The same alphabet the printer accepts unquoted (`Print.simpleSymbolSpecials`).
@@ -346,10 +432,15 @@ def isOpaqueStructural (key : StructuralKey) : TranslateM Bool := do
 
 /-- Record that SMT symbol `name` stands for the Lean term `e`, for proof replay.
 Idempotent; the first recording wins, so a symbol reused across occurrences keeps its
-original term. -/
+original term. A term over a local that translation opened (a binder, or the proof of a
+`dite` branch) is not a term of the query's context, so it is not recorded. -/
 def recordSymbolExpr (name : String) (e : Expr) : TranslateM Unit := do
-  unless (← get).nameToExpr.contains name do
-    modify fun s => { s with nameToExpr := s.nameToExpr.insert name e }
+  let st ← get
+  if st.nameToExpr.contains name then return
+  if e.hasFVar then
+    let e ← instantiateMVars e
+    unless (Lean.collectFVars {} e).fvarIds.all st.inputLCtx.contains do return
+  modify fun s => { s with nameToExpr := s.nameToExpr.insert name e }
 
 /-- Register an emitted assertion's provenance, returning the fact id to embed in
 its `:named` attribute. -/

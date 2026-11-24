@@ -10,6 +10,7 @@ needed — the whole encoding is user code.
 
 `AMap κ ν` is a *total* map (every key has a value), which is exactly SMT's array
 model: `(Array K V)` is a total function `K → V`. `get`/`set` are `select`/`store`.
+The `.totalMap` encoding adds a validity predicate when keys or values need a guard.
 -/
 
 open Crush Crush.SMT
@@ -33,33 +34,39 @@ end AMap
 
 /-! ## The encoding, as user metaprograms
 
-The sort handler turns `AMap K V` into `(Array ⟦K⟧ ⟦V⟧)`. The operation handlers turn
-`get`/`set` into `select`/`store`. -/
+The sort handler encodes `AMap K V` as a total map read by `AMap.get`, which crush turns
+into `(Array ⟦K⟧ ⟦V⟧)`. The operation handlers turn `get`/`set` into `select`/`store`. -/
+
+open Lean in
+def amapLookup (k v : Expr) : Expr := mkApp2 (mkConst ``AMap.get) k v
 
 @[crush_translate_sort]
 def amapSort : SortHandler := fun ctx => do
   let .const ``AMap _ := ctx.fn | return none
-  match ctx.args with
-  | #[k, v] => return some (.app (.symb "Array") #[← ctx.emitSort k, ← ctx.emitSort v])
-  | _ => return none
+  let #[k, v] := ctx.args | return none
+  return some (.totalMap k v (amapLookup k v))
+
+-- An operation applies only to maps encoded with `AMap.get` as their lookup.
+open Lean in
+def amapEncoded (k v : Expr) : TranslateM Bool :=
+  return (← totalMapEncoding? (mkApp2 (mkConst ``AMap) k v) (amapLookup k v)).isSome
 
 @[crush_translate]
 def amapGet : TranslationHandler := fun ctx => do
   let .const ``AMap.get _ := ctx.fn | return none
   -- `@AMap.get κ ν m k` — the two leading type args are dropped by the encoding.
-  match ctx.args with
-  | #[_, _, m, k] =>
-    return some (smt| (select $(← ctx.emitTerm m) $(← ctx.emitTerm k)))
-  | _ => return none
+  let #[kTy, vTy, m, k] := ctx.args | return none
+  unless ← amapEncoded kTy vTy do return none
+  return some (smt| (select $(← ctx.emitTerm m) $(← ctx.emitTerm k)))
 
 @[crush_translate]
 def amapSet : TranslationHandler := fun ctx => do
   let .const ``AMap.set _ := ctx.fn | return none
   -- `@AMap.set κ ν inst m k v` — drop the two type args and the `DecidableEq` instance.
-  match ctx.args with
-  | #[_, _, _, m, k, v] =>
-    return some (smt| (store $(← ctx.emitTerm m) $(← ctx.emitTerm k) $(← ctx.emitTerm v)))
-  | _ => return none
+  -- A Lean key and value keep the array valid.
+  let #[kTy, vTy, _, m, k, v] := ctx.args | return none
+  unless ← amapEncoded kTy vTy do return none
+  return some (smt| (store $(← ctx.emitTerm m) $(← ctx.emitTerm k) $(← ctx.emitTerm v)))
 
 set_option crush.trust "trust"
 
@@ -91,3 +98,73 @@ theorem amap_bool_row (m : AMap Int Bool) (k : Int) (b : Bool) :
 #guard_msgs(error, substring := true) in
 theorem amap_row_false (m : AMap Int Int) (k v w : Int) :
     AMap.get (AMap.set m k v) k = w := by crush
+
+/-! ## Guarded keys and values
+
+A valid array holds a valid value at every Lean key and one padding value at every other
+key, so each map has exactly one array. -/
+
+theorem amap_nat_row_same (m : AMap Nat Int) (k : Nat) (v : Int) :
+    AMap.get (AMap.set m k v) k = v := by crush
+
+theorem amap_nat_row_diff (m : AMap Nat Int) (k₁ k₂ : Nat) (v : Int) (h : k₁ ≠ k₂) :
+    AMap.get (AMap.set m k₁ v) k₂ = AMap.get m k₂ := by crush
+
+-- Maps that agree on every Lean key are equal, since both pad the other keys.
+theorem amap_nat_ext (m₁ m₂ : AMap Nat Int) (h : ∀ k, AMap.get m₁ k = AMap.get m₂ k) :
+    m₁ = m₂ := by crush
+
+theorem amap_nat_values (m : AMap Int Nat) (k : Int) : 0 ≤ ((AMap.get m k : Nat) : Int) := by crush
+
+structure Account where
+  id : Nat
+  deriving DecidableEq
+
+theorem amap_structure_key (m : AMap Account Int) (k : Account) (v : Int) :
+    AMap.get (AMap.set m k v) k = v := by crush
+
+-- Two written forms of one map type share an encoding.
+def Score := Int
+
+theorem amap_alias (m : AMap Score Int) (m' : AMap Int Int) (k : Int) (h : m' = m) :
+    AMap.get m' k = AMap.get m k := by crush
+
+-- A map with no keys is unique, so agreeing value encodings share one padding value.
+theorem amap_alias_pad (m₁ : AMap Empty (AMap Score Int)) (m₂ : AMap Empty (AMap Int Int)) :
+    m₁ = m₂ := by crush
+
+structure Box (α : Type) where
+  x : α
+
+abbrev Count := Nat
+
+theorem amap_builtin_alias_pad (m₁ : AMap Empty (Box Count)) (m₂ : AMap Empty (Box Nat)) :
+    m₁ = m₂ := by crush
+
+theorem amap_array_alias_pad (m₁ : AMap Empty (Array Count)) (m₂ : AMap Empty (Array Nat)) :
+    m₁ = m₂ := by crush
+
+-- A key type encoded differently from its abbreviation gets its own declarations.
+abbrev Flag := Bool
+
+@[crush_translate_sort]
+def flagSort : SortHandler := fun ctx => do
+  let .const ``Flag _ := ctx.fn | return none
+  return some (.full (.app (.indexed "BitVec" #[.inr 1]) #[]))
+
+opaque observe {κ : Type} : AMap κ Nat → Int
+
+theorem amap_abbrev_identity (m₁ : AMap Flag Nat) (m₂ : AMap Bool Nat) :
+    observe m₁ + observe m₂ = observe m₂ + observe m₁ := by crush
+
+/-! A map inside its own value type makes that datatype opaque, from either direction. -/
+
+inductive Tree where
+  | leaf (n : Nat)
+  | node (children : AMap Nat Tree)
+
+theorem amap_cycle_tree_first (t : Tree) (c : AMap Nat Tree) (j : Nat) (h : AMap.get c 0 = t)
+    (hj : j ≠ 0) : AMap.get (AMap.set c j t) 0 = t := by crush
+
+theorem amap_cycle_map_first (c : AMap Nat Tree) (t : Tree) (j : Nat) (h : AMap.get c 0 = t)
+    (hj : j ≠ 0) : AMap.get (AMap.set c j t) 0 = t := by crush

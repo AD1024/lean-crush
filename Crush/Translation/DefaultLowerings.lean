@@ -60,7 +60,10 @@ private def decisionEncoding : TranslateM (SSort × SMT.Term) := do
 def decidableSort : SortHandler := fun ctx => do
   let ty := mkAppN ctx.fn ctx.args
   unless ← hasDecidableCodomain ty do return none
-  return some (← decisionEncoding).1
+  -- Every decision type is a singleton with this sort, so all share one owner.
+  let representative := mkApp (mkConst ``Decidable) (mkConst ``True)
+  if ty != representative then return some (.sameAs representative)
+  return some (.full (← decisionEncoding).1)
 
 /-- A concrete decision or dependent decision procedure is the unique inhabitant
 of the singleton decision sort. `Decidable` catches values and syntactic dependent
@@ -220,12 +223,10 @@ private structure OptionCtors where
 /-- The constructors of the SMT datatype that `Option elem` translates to, or `none`
 when `Option elem` is opaque in this query (an untranslatable `elem`) or a sort
 handler selected another representation. The lowering then declines. -/
-private def optionCtors? (ctx : TranslationCtx) (elem : Expr) :
+private def optionCtors? (elem : Expr) :
     TranslateM (Option OptionCtors) := do
   let optionTy ← mkAppM ``Option #[elem]
-  let actual ← ctx.emitSort optionTy
-  let some (_, _, _, optionSort) ← datatypeSort? optionTy | return none
-  unless actual == .app (.symb optionSort) #[] do return none
+  let some (_, _, _, optionSort) ← valueDatatypeSort? optionTy | return none
   return some {
     noneCtor := ← reserveCtorSymbol optionSort ``Option.none
     someCtor := ← reserveCtorSymbol optionSort ``Option.some }
@@ -308,7 +309,7 @@ def arrayGetElemOpt : LoweringHandler := fun ctx => do
   unless (← whnf idxTy).isConstOf ``Nat do return none
   unless ← isDefEqRigid elem arrayElem do return none
   unless ctx.hasInstanceHead 4 ``Array.instGetElem?NatLtSize do return none
-  let some option ← optionCtors? ctx arrayElem | return none
+  let some option ← optionCtors? arrayElem | return none
   let sidx ← ctx.emitTerm idx
   withFiniteArray ctx arrayElem arr fun view => do
     let value := (smt| (select $(view.data) $sidx))
@@ -389,7 +390,7 @@ def arrayBackBang : LoweringHandler := fun ctx => do
 @[crush_lower Array.back?]
 def arrayBackOpt : LoweringHandler := fun ctx => do
   let #[elem, arr] := ctx.args | return none
-  let some option ← optionCtors? ctx elem | return none
+  let some option ← optionCtors? elem | return none
   withFiniteArray ctx elem arr fun view => do
     let value := (smt| (select $(view.data) (- $(view.length) 1)))
     let someTerm := SMT.Term.app (.symb option.someCtor) #[value]

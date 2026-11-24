@@ -2,11 +2,12 @@ import Crush.Solver.Alethe.ReplayAttr
 import Crush.Solver.Alethe.BitBlast
 
 /-!
-# Checked replay of bit-blasted addition and multiplication
+# Checked replay of bit-blasted steps
 
-Handlers for `bv_bitblast_step_bvadd`, `bv_bitblast_step_bvmult` and
-`bv_bitblast_step_bvequal`, proved with `add_eq_of_bits`, `mul_eq_of_bits` and
-`eq_iff_of_bits`. Each step is kernel-checked before it is returned.
+Handlers for `bv_bitblast_step_bvadd`, `bv_bitblast_step_bvmult`,
+`bv_bitblast_step_bvequal`, `bv_bitblast_step_extract` and `bv_bitblast_step_concat`,
+proved with `add_eq_of_bits`, `mul_eq_of_bits`, `eq_iff_of_bits` and `eq_of_bits`. Each
+step is kernel-checked before it is returned.
 -/
 
 open Lean Meta Elab Tactic
@@ -48,6 +49,25 @@ where
     | (``List.nil, #[_]) => some acc
     | (``List.cons, #[_, head, tail]) => go tail (acc.push head)
     | _ => none
+
+/-- A concrete width: numerals, `+`, `-`, and lengths of list literals. -/
+partial def widthValue? (e : Expr) (fuel : Nat := 64) : MetaM (Option Nat) := do
+  if let some n := e.rawNatLit? then return some n
+  if let some n ← getNatValue? e then return some n
+  if fuel == 0 then return none
+  let binary (op : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Nat) := do
+    let some a ← widthValue? a (fuel - 1) | return none
+    let some b ← widthValue? b (fuel - 1) | return none
+    return some (op a b)
+  match e.getAppFnArgs with
+  | (``List.length, #[_, l]) => return (listElems? l).map (·.size)
+  | (``HAdd.hAdd, #[_, _, _, _, a, b]) | (``Nat.add, #[a, b]) => binary (· + ·) a b
+  | (``HSub.hSub, #[_, _, _, _, a, b]) | (``Nat.sub, #[a, b]) => binary (· - ·) a b
+  | (``Nat.succ, #[a]) => return (← widthValue? a (fuel - 1)).map (· + 1)
+  | _ =>
+    let e' ← whnf e
+    if e' == e then return none
+    widthValue? e' (fuel - 1)
 
 /-- `listElems?`, computed once per list. -/
 private def cachedListElems? (e : Expr) : ReifyM (Option (Array Expr)) := do
@@ -172,6 +192,30 @@ mutual
       if let (some width, some value) := (← getNatValue? n, ← getNatValue? m) then
         let b := if k < width && value.testBit k then ``Bool.true else ``Bool.false
         return { value := mkConst b, proof := eqRefl (mkConst b) }
+    | (``BitVec.extractLsb, #[n, hi, lo, x]) =>
+      if let (some h, some l) := (← widthValue? hi, ← widthValue? lo) then
+        if k < h - l + 1 then
+          let rx ← bitOf n x (l + k)
+          let width ← mkAppM ``HAdd.hAdd #[← mkAppM ``HSub.hSub #[hi, lo], mkNatLit 1]
+          let hk ← mkDecideProof (← mkAppM ``LT.lt #[kE, width])
+          let source := getLsbD n x (mkNatLit (l + k))
+          return { value := rx.value
+                   proof := eqTrans bit source rx.value
+                     (mkAppN (mkConst ``getLsbD_extractLsb_of_lt) #[n, hi, lo, x, kE, hk])
+                     rx.proof }
+    | (``BitVec.append, #[n, m, x, y]) =>
+      if let some low ← widthValue? m then
+        if k < low then
+          let ry ← bitOf m y k
+          let hk ← mkDecideProof (← mkAppM ``LT.lt #[kE, m])
+          return { value := ry.value
+                   proof := eqTrans bit (getLsbD m y kE) ry.value
+                     (mkAppN (mkConst ``getLsbD_append_of_lt) #[n, m, x, y, kE, hk]) ry.proof }
+        let rx ← bitOf n x (k - low)
+        let hk ← mkDecideProof (← mkAppM ``LE.le #[m, kE])
+        return { value := rx.value
+                 proof := eqTrans bit (getLsbD n x (mkNatLit (k - low))) rx.value
+                   (mkAppN (mkConst ``getLsbD_append_of_ge) #[n, m, x, y, kE, hk]) rx.proof }
     | _ => pure ()
     return { value := bit, proof := eqRefl bit }
 
@@ -336,8 +380,47 @@ def replayBitBlastEqual (ctx : ReplayRuleContext) : TacticM (Option Expr) := do
     return none
   return some proof
 
+/-- Replay `L = R` when bit `k` of both sides reifies to the same formula, as in
+`extract` and `concat` steps. -/
+def replayBitBlastBits (ctx : ReplayRuleContext) : TacticM (Option Expr) := do
+  let target ← instantiateMVars ctx.target
+  if target.hasMVar then return none
+  let some (type, lhs, rhs) := target.eq? | return none
+  let (``BitVec, #[w]) := (← whnf type).getAppFnArgs | return none
+  let some width ← widthValue? w | return none
+  if width == 0 then return none
+  let build : ReifyM (Option Expr) := do
+    let mut values := #[]
+    let mut lProofs := #[]
+    let mut rProofs := #[]
+    for k in [:width] do
+      let rl ← bitOf w lhs k
+      let rr ← bitOf w rhs k
+      unless rl.value == rr.value do return none
+      values := values.push rl.value
+      lProofs := lProofs.push rl.proof
+      rProofs := rProofs.push rr.proof
+    let a ← bitFunction values
+    let bitEq (v : Expr) : Expr :=
+      .lam `k (mkConst ``Nat)
+        (mkApp3 (mkConst ``Eq [1]) boolType (getLsbD w v (.bvar 0)) (mkApp a (.bvar 0)))
+        .default
+    return some <| mkAppN (mkConst ``eq_of_bits)
+      #[w, lhs, rhs, a, forallLt (bitEq lhs) lProofs, forallLt (bitEq rhs) rProofs]
+  let some proof ← (try build.run' {} catch _ => pure none) | return none
+  unless ← kernelAccepts target proof do
+    trace[crush.replay] "bit-blast step {ctx.stepId}: the bits do not match"
+    return none
+  return some proof
+
 @[crush_replay_rule "bv_bitblast_step_bvequal"]
 def replayBitBlastEq : ReplayRuleHandler := replayBitBlastEqual
+
+@[crush_replay_rule "bv_bitblast_step_extract"]
+def replayBitBlastExtract : ReplayRuleHandler := replayBitBlastBits
+
+@[crush_replay_rule "bv_bitblast_step_concat"]
+def replayBitBlastConcat : ReplayRuleHandler := replayBitBlastBits
 
 @[crush_replay_rule "bv_bitblast_step_bvadd"]
 def replayBitBlastAdd : ReplayRuleHandler := fun ctx => replayBitBlast ctx false

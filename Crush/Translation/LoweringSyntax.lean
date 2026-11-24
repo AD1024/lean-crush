@@ -125,6 +125,23 @@ def elabLoweringRhs : Term.TermElab := fun stx expectedType? => do
     if let .ok .. := result then return ← Term.applyResult result
   Term.elabTermEnsuringType candidates[2]! expectedType?
 
+syntax (name := loweringSortRhs) "lowering_sort_rhs% " term : term
+
+/-- A sort lowering's right-hand side: a `SortEncoding`, or an SMT sort, which is `.full`. -/
+@[term_elab loweringSortRhs]
+def elabLoweringSortRhs : Term.TermElab := fun stx expectedType? => do
+  let rhs : TSyntax `term := ⟨stx[1]⟩
+  let candidates := #[rhs, (← `(term| some <$> $rhs)),
+    (← `(term| Option.map SortEncoding.full <$> ($rhs : TranslateM (Option SMT.SSort)))),
+    (← `(term| (some ∘ SortEncoding.full) <$> ($rhs : TranslateM SMT.SSort))),
+    (← `(term| pure (some ($rhs : SortEncoding)))),
+    (← `(term| pure (some (SortEncoding.full $rhs))))]
+  for candidate in candidates.pop do
+    let result ← Term.observing <| Term.withoutErrToSorry <|
+      Term.elabTermEnsuringType candidate expectedType?
+    if let .ok .. := result then return ← Term.applyResult result
+  Term.elabTermEnsuringType candidates.back! expectedType?
+
 elab_rules : command
   | `(register_lowering $kind:crushLoweringKind $[$priority:prio]?
       $[with $contextName:ident]?
@@ -164,11 +181,14 @@ elab_rules : command
         `(doElem| let $value ← Lean.Meta.inferType (Lean.mkAppN ($ctx).fn ($ctx).args))
       | _ => `(doElem| let $value := Lean.mkAppN ($ctx).fn ($ctx).args)
     let checks := code.checks
+    let body ← match kind with
+      | `(crushLoweringKind| sort) => `(lowering_sort_rhs% $rhs)
+      | _ => `(lowering_rhs% $rhs)
     elabCommand (← `(command|
       @[$attrStx:attr] private def $name : $resultType := fun $ctx => do
         $input:doElem
         $[$checks:doElem]*
         $[$bindings:doElem]*
-        lowering_rhs% $rhs))
+        $body:term))
 
 end Crush

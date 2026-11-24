@@ -470,6 +470,10 @@ def finiteArrayElem? (ty : Expr) : MetaM (Option Expr) := do
   let #[elem] := ty.getAppArgs | return none
   return some elem
 
+/-- `Array elem`, as `whnf` leaves it in an encoding owner. -/
+def finiteArrayInstance (elem : Expr) : MetaM Expr :=
+  return mkApp (mkConst ``Array [← getDecLevel elem]) elem
+
 /-- Whether `e` is an application of an overloaded arithmetic/comparison operator
 whose instance argument is **not** the canonical global instance.
 
@@ -771,6 +775,19 @@ def isSortRefusal : Exception → Bool
   | .error _ msg => msg.hasTag (· == sortRefusalTag)
   | _ => false
 
+/-- Tag nested inside `sortRefusalTag` when two encodings of types Lean passes values between
+conflict. -/
+def encodingConflictTag : Name := `crush.encodingConflict
+
+/-- An encoding-conflict refusal: `msg` tagged with both tags. -/
+def encodingConflict (msg : MessageData) : MessageData :=
+  .tagged sortRefusalTag (.tagged encodingConflictTag msg)
+
+/-- Whether `e` is an encoding conflict (see `encodingConflictTag`). -/
+def isEncodingConflict : Exception → Bool
+  | .error _ msg => msg.hasTag (· == encodingConflictTag)
+  | _ => false
+
 /-- Structural identity of a datatype instantiation: its head, universe levels, and
 parameters. -/
 def datatypeKey (n : Name) (levels : List Level) (typeArgs : Array Expr) : StructuralKey :=
@@ -831,6 +848,30 @@ empty and inhabited instantiations of the same quantified type variable. -/
 private def checkSortClosed (ty : Expr) : TranslateM Unit :=
   refuseBoundDependency ty "crush: cannot translate a sort depending on a bound variable:"
 
+/-- Add the sort symbols of `s` to `acc`. -/
+private partial def sortSymbols : SSort → Std.HashSet String → Std.HashSet String
+  | .app id args, acc =>
+    let acc := if let .symb name := id then acc.insert name else acc
+    args.foldl (fun acc arg => sortSymbols arg acc) acc
+  | .bvar _, acc => acc
+
+/-- Whether two encodings of one sort read values the same way. Built-in encodings of
+different types agree when both types are checked instances of one datatype or finite-array
+declaration (`checkSharedInstance`). Total-map encodings agree when their lookups are
+definitionally equal and their keys and values agree. -/
+partial def ownersAgree (o₁ o₂ : EncodingOwner) : TranslateM Bool := do
+  if o₁ == o₂ then return true
+  match o₁, o₂ with
+  | .builtin t₁, .builtin t₂ =>
+    let shared := (← get).sharedInstances
+    return match shared[t₁]?, shared[t₂]? with
+      | some s₁, some s₂ => s₁ == s₂
+      | _, _ => false
+  | .totalMap l₁ k₁ v₁, .totalMap l₂ k₂ v₂ =>
+    return (← ownersAgree k₁ k₂) && (← ownersAgree v₁ v₂) &&
+      (← withNewMCtxDepth (withTransparency .all (isDefEq l₁ l₂)))
+  | _, _ => return false
+
 mutual
   /-- Sort translation. Interpreted Lean types map to SMT theory sorts; supported
   inductives are declared as SMT datatypes; everything else becomes a declared
@@ -845,12 +886,8 @@ mutual
   afterwards, for a handler registered against that instead. -/
   partial def emitSort (e : Expr) : TranslateM SSort := do
     let e ← instantiateMVars e
-    let handlers ← if ← hasSortHandlers then getSortHandlers else pure #[]
-    if let some s ← trySortHandlers handlers e then return s
-    let normalized ← whnf e
-    if normalized != e then
-      if let some s ← trySortHandlers handlers normalized then return s
-    let e := normalized
+    if let some claim ← claimedSort? e then return claim.sort
+    let e ← whnf e
     checkSortClosed e
     match e with
     | .const ``Bool _ => return .app (.symb "Bool") #[]
@@ -957,7 +994,7 @@ mutual
 
   /-- Offer a Lean type to `handlers`, in the priority order they were resolved in. -/
   partial def trySortHandlers (handlers : Array SortHandler) (e : Expr) :
-      TranslateM (Option SSort) := do
+      TranslateM (Option SortEncoding) := do
     if handlers.isEmpty then return none
     let (fn, args) := getAppFnArgs' e
     let ctx : TranslationCtx := {
@@ -966,9 +1003,141 @@ mutual
       emitSort := emitSort
       declare  := declareViaThunk }
     for h in handlers do
-      if let some s ← h ctx then
-        return some s
+      if let some enc ← h ctx then return some enc
     return none
+
+  /-- The encoding a registered handler gives `e`, offered as written and then normalized.
+  Resolved once per type. Only an unclaimed type gets the built-in encoding of its normal
+  form: `≥ 0`, selectors, constructors and `wf_T`. -/
+  partial def claimedSort? (e : Expr) : TranslateM (Option SortClaim) := do
+    let e ← instantiateMVars e
+    if let some claim := (← get).sortClaims[e]? then return claim
+    if !(← hasSortHandlers) then return none
+    if (← get).claimsInProgress.contains e then
+      throwError (MessageData.tagged sortRefusalTag
+        m!"crush: the sort handler for{indentExpr e}\nneeds the encoding of that type itself.")
+    let offered : TranslateM (Option SortClaim) := do
+      match ← trySortHandlers (← getSortHandlers) e with
+      | some enc => some <$> resolveClaim e enc
+      | none =>
+        let normalized ← whnf e
+        if normalized != e then claimedSort? normalized else pure none
+    modify fun st => { st with claimsInProgress := st.claimsInProgress.push e }
+    let claim ← tryFinally offered
+      (modify fun st => { st with claimsInProgress := st.claimsInProgress.pop })
+    modify fun st => { st with sortClaims := st.sortClaims.insert e claim }
+    return claim
+
+  /-- Whose encoding the values of `ty` use. -/
+  partial def encodingOwner (ty : Expr) : TranslateM EncodingOwner := do
+    if let some claim ← claimedSort? ty then return claim.owner
+    return .builtin (← whnf (← instantiateMVars ty))
+
+  /-- Resolve handler encoding `enc` of `e`. Lean passes values between definitionally equal
+  types, and operations read them in the encoding of the type they expect. So all of these
+  types must give a sort they share the same owner. -/
+  partial def resolveClaim (e : Expr) (enc : SortEncoding) : TranslateM SortClaim := do
+    let (sort, owner) ← match enc with
+      | .sameAs ty =>
+        let ty ← instantiateMVars ty
+        unless !ty.hasLooseBVars && (← isType ty) do
+          throwError (MessageData.tagged sortRefusalTag
+            m!"crush: a sort handler encodes{indentExpr e}\nlike{indentExpr ty}\nwhich is \
+              not a type.")
+        pure (← emitSort ty, ← encodingOwner ty)
+      | .full s => pure (s, .handler e)
+      | .totalMap key value lookup =>
+        let key ← instantiateMVars key
+        let value ← instantiateMVars value
+        let lookup ← instantiateMVars lookup
+        for ty in #[key, value] do
+          unless !ty.hasLooseBVars && (← isType ty) do
+            throwError (MessageData.tagged sortRefusalTag
+              m!"crush: a sort handler encodes{indentExpr e}\nas a total map over{indentExpr ty}\n\
+                which is not a type.")
+        if (← whnf e).isForall then
+          throwError (MessageData.tagged sortRefusalTag
+            m!"crush: a sort handler encodes the function type{indentExpr e}\nas a total map. \
+              Built-in operations apply its values as functions.")
+        let expected ← mkArrow e (← mkArrow key value)
+        unless ← withNewMCtxDepth (isDefEq (← inferType lookup) expected) do
+          throwError (MessageData.tagged sortRefusalTag
+            m!"crush: the lookup{indentExpr lookup}\nof a total-map encoding does not have \
+              type{indentExpr expected}")
+        let enc ← declareTotalMap key value
+        pure (.app (.symb "Array") #[enc.keySort, enc.valueSort],
+          .totalMap lookup (← encodingOwner key) (← encodingOwner value))
+    let nf ← whnf e
+    -- Register the normal form's own handler encoding first, even if `nf` is not mentioned.
+    if nf != e then discard <| claimedSort? nf
+    let some resolved ← TranslateM.resolveSort sort
+      | refuseEncoding e sort m!"Its `define-sort` synonyms do not expand within the depth \
+          crush allows."
+    if let some builtin ← builtinSortFor? nf resolved then
+      if let some builtin ← TranslateM.resolveSort builtin then
+        registerEncoding e nf builtin (.builtin nf)
+    registerEncoding e nf resolved owner
+    modify fun st => { st with claimedSortSymbols := sortSymbols resolved st.claimedSortSymbols }
+    return { sort, encoding := enc, owner }
+
+  /-- The sort of `nf`'s built-in encoding if it may be `target`: a theory sort, or a sort
+  crush has already generated. A sort generated later has a fresh name, so it differs. -/
+  partial def builtinSortFor? (nf : Expr) (target : SSort) : TranslateM (Option SSort) := do
+    let theory (name : String) := some (SSort.app (.symb name) #[])
+    match nf with
+    | .const ``Nat _ | .const ``Int _ => return theory "Int"
+    | .const ``Bool _ => return theory "Bool"
+    | .const ``String _ => return theory "String"
+    | .sort l => return if l.isZero then theory "Bool" else none
+    | _ =>
+    if let some w ← bvWidthOfType? nf then return some (bvSort w)
+    let generated (key : StructuralKey) : TranslateM (Option SSort) := do
+      return (← TranslateM.structuralSymbol? key).map fun name => SSort.app (.symb name) #[]
+    if let some elem ← finiteArrayElem? nf then
+      return ← generated { tag := "finite-array", name := ``Array, typeExprs := #[elem] }
+    if let some shape ← arrowShape? nf then
+      unless (← TranslateM.getConfig).hoMode == .native do
+        return ← generated (arrowKey nf)
+      -- Native arrows are theory sorts built from their parts' sorts.
+      let .app (.symb "->") parts := target | return none
+      unless parts.size == shape.args.size + 1 do return none
+      return ← withRefusalRollback do
+        return nativeArrowSort (← shape.args.mapM emitSort) (← emitSort shape.res)
+    if let some (n, levels, typeArgs) ← supportedDatatypeType? nf then
+      if let some s ← generated (datatypeKey n levels typeArgs) then return some s
+    generated { tag := "opaque-sort", typeExprs := #[nf] }
+
+  /-- Record that `owner`'s encoding gives `nf` the sort `sort`, refusing `e`'s claim if a
+  definitionally equal type already uses that sort with another owner. -/
+  partial def registerEncoding (e nf : Expr) (sort : SSort) (owner : EncodingOwner) :
+      TranslateM Unit := do
+    let key := toString sort
+    let entries := (← get).encodingsBySort.getD key #[]
+    if entries.any fun (ty, o) => o == owner && ty == nf then return
+    for (ty, other) in entries do
+      if other == owner then continue
+      unless ← withNewMCtxDepth (withTransparency .all (isDefEq ty nf)) do continue
+      if ← ownersAgree other owner then continue
+      let why := match other with
+        | .builtin ty =>
+          if ty == e then m!"Built-in operations on the type read that sort in its built-in \
+            encoding."
+          else m!"Built-in operations read that sort as the encoding of{indentExpr ty}\nand \
+            Lean passes values between the two types."
+        | .handler ty => m!"A sort handler also encodes{indentExpr ty}\nas that sort, and Lean \
+            passes values between the two types."
+        | .totalMap lookup .. => m!"A total-map encoding with the lookup{indentExpr lookup}\n\
+            also uses that sort, and Lean passes values between the two types."
+      refuseEncoding e sort m!"{why} Return `.sameAs` a type to share its encoding, or use \
+        a different sort."
+    modify fun st => { st with encodingsBySort :=
+      st.encodingsBySort.insert key (entries.push (nf, owner)) }
+
+  /-- Refuse a handler's encoding of `e` as `sort`. -/
+  partial def refuseEncoding {α : Type} (e : Expr) (sort : SSort) (why : MessageData) :
+      TranslateM α :=
+    throwError (encodingConflict
+      m!"crush: a sort handler encodes{indentExpr e}\nas the SMT sort `{toString sort}`. {why}")
 
   /-- The conjoined well-formedness conditions on SMT binders `names` of Lean types
   `tys`, or `none` when none of them constrains its sort. -/
@@ -1039,26 +1208,26 @@ mutual
 
   Captures are the λ's free fvars that are themselves SMT-bound (quantifier
   variables); free fvars from the local context are already global symbols and need
-  no parameterization. Keyed on the λ term, so repeated/α-equivalent λs share one
-  closure. -/
+  no parameterization. A λ that uses a hypothesis opened during translation gets its
+  axiom under that hypothesis's proposition. Keyed on the λ term, so
+  repeated/α-equivalent λs share one closure. -/
   partial def emitClosure (lam : Expr) : TranslateM SMT.Term := do
     let lamTy ← whnf (← inferType lam)
     let (_, appName) ← declareArrowSort lamTy
     let some shape ← arrowShape? lamTy
       | throwError "crush: internal — closure for non-arrow type {lamTy}"
     let key := closureKey lam
-    -- Captured SMT-bound variables, in a deterministic order.
     let st ← get
-    let captures := (collectFVars lam).filter fun fid =>
-      st.boundVars.contains fid || st.funVars.contains fid
-    let replayHead ← mkLambdaFVars (captures.map mkFVar) lam
+    let (captures, hypotheses) ← openedLocals lam
+    let recordReplayHead (name : String) : TranslateM Unit := do
+      TranslateM.recordSymbolExpr name (← mkLambdaFVars (captures.map mkFVar) lam)
     if let some existing ← TranslateM.structuralSymbol? key then
-      TranslateM.recordSymbolExpr existing replayHead
+      recordReplayHead existing
       let capArgs ← captures.mapM fun fid => emitTerm (.fvar fid)
       return if capArgs.isEmpty then .const existing
              else .app (.symb existing) capArgs
     let cloName ← TranslateM.symbolForStructural key "clo"
-    TranslateM.recordSymbolExpr cloName replayHead
+    recordReplayHead cloName
     let capSorts ← captures.mapM fun fid => do emitSort (← fid.getType)
     let (arrowSort, _) ← declareArrowSort lamTy
     TranslateM.emitCommand (.declFun cloName capSorts arrowSort)
@@ -1073,27 +1242,29 @@ mutual
       capRefs := capRefs.push (.const nm)
     let cloApp := if capRefs.isEmpty then SMT.Term.const cloName
                   else SMT.Term.app (.symb cloName) capRefs
-    let (paramBinders, bodyTerm) ← TranslateM.withCapturedLets (emitLambdaBody lam shape)
+    let (paramBinders, bodyTerm, assumed) ← TranslateM.withCapturedLets do
+      let (paramBinders, bodyTerm) ← emitLambdaBody lam shape
+      return (paramBinders, bodyTerm, ← hypothesisTerms hypotheses)
     let lhs := SMT.Term.app (.symb appName)
       (#[cloApp] ++ paramBinders.map (fun (n, _) => SMT.Term.const n))
-    let axiomBody := (smt| (= $lhs $bodyTerm))
-    -- The defining equation holds at well-formed arguments and captures only; the body is
-    -- a Lean term and has no meaning at a value outside the encoded type's image.
+    -- The λ is a Lean function only at well-formed arguments and captures, and only where
+    -- the hypotheses it uses (a `dite` branch's proof) hold. Its defining equation and
+    -- its validity are asserted there and nowhere else: the body has no meaning at a
+    -- padding value, nor under a hypothesis that fails.
     let captureTys ← captures.mapM fun fid => fid.getType
-    let axiomBody ←
-      match ← binderGuard ((binders ++ paramBinders).map (·.1)) (captureTys ++ shape.args) with
-      | none => pure axiomBody
-      | some g => pure (smt| (=> $g $axiomBody))
+    let guarded (names : Array String) (tys : Array Expr) (fact : SMT.Term) :
+        TranslateM SMT.Term := do
+      let conds := (← binderGuard names tys).toArray ++ assumed
+      if conds.isEmpty then return fact
+      let guard := if conds.size == 1 then conds[0]! else SMT.Term.symbApp "and" conds
+      return (smt| (=> $guard $fact))
     let allBinders := binders ++ paramBinders
+    let axiomBody ← guarded (allBinders.map (·.1)) (captureTys ++ shape.args)
+      (smt| (= $lhs $bodyTerm))
     TranslateM.emitCommand (.assert
       (if allBinders.isEmpty then axiomBody else .forallE allBinders axiomBody))
-    -- A closure at valid captures is an actual Lean function. Do not assert this
-    -- for padding captures, which need not correspond to any Lean environment.
     if let some valid ← wfCondition lamTy cloApp then
-      let valid ←
-        match ← binderGuard (binders.map (·.1)) captureTys with
-        | none => pure valid
-        | some guard => pure (smt| (=> $guard $valid))
+      let valid ← guarded (binders.map (·.1)) captureTys valid
       TranslateM.emitCommand (.assert
         (if binders.isEmpty then valid else .forallE binders valid))
     let capArgs ← captures.mapM fun fid => emitTerm (.fvar fid)
@@ -1144,20 +1315,37 @@ mutual
             bind (go (i + 1) e (acc.push x))
     go 0 body #[]
 
-  /-- All free variables of `e`, in first-occurrence order. -/
-  partial def collectFVars (e : Expr) : Array FVarId :=
-    go e #[]
-  where
-    go (e : Expr) (acc : Array FVarId) : Array FVarId :=
-      match e with
-      | .fvar fid => if acc.contains fid then acc else acc.push fid
-      | .app f a => go a (go f acc)
-      | .lam _ t b _ => go b (go t acc)
-      | .forallE _ t b _ => go b (go t acc)
-      | .letE _ t v b _ => go b (go v (go t acc))
-      | .mdata _ b => go b acc
-      | .proj _ _ b => go b acc
-      | _ => acc
+  /-- The locals of `e` that translation introduced. `bound` are those of an SMT binder,
+  in first-occurrence order. `hypotheses` are the rest: the proof of a `dite` branch or
+  of a proof binder. A hypothesis adds the locals of its proposition. -/
+  partial def openedLocals (e : Expr) : TranslateM (Array FVarId × Array FVarId) := do
+    let st ← get
+    let mut bound := #[]
+    let mut hypotheses := #[]
+    -- Lean's collector visits each shared subterm once and skips closed ones.
+    let mut found := Lean.collectFVars {} e
+    let mut seen : FVarIdSet := {}
+    let mut i := 0
+    while i < found.fvarIds.size do
+      let id := found.fvarIds[i]!
+      i := i + 1
+      if seen.contains id then continue
+      seen := seen.insert id
+      if st.boundVars.contains id || st.funVars.contains id then
+        bound := bound.push id
+      else unless st.inputLCtx.contains id do
+        hypotheses := hypotheses.push id
+        found := Lean.collectFVars found (← instantiateMVars (← id.getType))
+    return (bound, hypotheses)
+
+  /-- The propositions of the opened `hypotheses`, as SMT terms. -/
+  partial def hypothesisTerms (hypotheses : Array FVarId) : TranslateM (Array SMT.Term) :=
+    hypotheses.mapM fun id => do
+      let prop ← id.getType
+      unless ← isProp prop do
+        throwError "crush: cannot translate a function over the local {mkFVar id}, \
+          which is not bound in the SMT query"
+      emitTerm prop
 
   /-- Allocate an opaque carrier, without asserting that its values represent Lean
   inhabitants. Callers must either prove nonemptiness or exclude padding values
@@ -1241,6 +1429,8 @@ mutual
       tag := "finite-array", name := ``Array, typeExprs := #[elem]
     }
     if let some sortName ← TranslateM.structuralSymbol? key then
+      checkSharedInstance sortName (← finiteArrayInstance elem) do
+        return #[(← emitSort elem, ← componentOwner elem)]
       let some sentinel ← TranslateM.structuralSymbol? (finiteArraySentinelKey elem)
         | throwError "internal error: finite Array sort `{sortName}` has no sentinel"
       return ← finiteArrayEncodingNames sortName sentinel
@@ -1250,6 +1440,8 @@ mutual
     let enc ← finiteArrayEncodingNames sortName sentinel
     markSortDeclared sortName
     let elemSort ← emitSort elem
+    recordSharedDeclaration sortName (← finiteArrayInstance elem)
+      #[(elemSort, ← componentOwner elem)]
     let intSort := SSort.app (.symb "Int") #[]
     let dataSort := SSort.app (.symb "Array") #[intSort, elemSort]
     TranslateM.emitCommand (.declDatatypes #[(sortName, 0, {
@@ -1290,6 +1482,110 @@ mutual
         (.app (.symb "Bool") #[]) body)
     return enc
 
+  /-- The array encoding of total maps from `key` to `value`, declared once per key and value
+  sorts and owners. A valid array holds a valid value at every Lean key and `pad` at every
+  other key, so each Lean map has exactly one array. `pad` is never guarded: `Empty → Empty`
+  has one function, yet no valid value to pad with. -/
+  partial def declareTotalMap (key value : Expr) : TranslateM TotalMapEncoding := do
+    let keySort ← emitSort key
+    let valueSort ← emitSort value
+    let keyOwner ← encodingOwner key
+    let valueOwner ← encodingOwner value
+    -- Owners that agree share one `pad`: Lean equates their maps.
+    for (ks, vs, ko, vo, enc) in (← get).totalMaps do
+      if ks == keySort && vs == valueSort && (← ownersAgree ko keyOwner) &&
+          (← ownersAgree vo valueOwner) then
+        return enc
+    -- A guard over a datatype still being declared would reference its undefined `wf`.
+    -- The refusal makes `declareDatatype?` roll that datatype back to an opaque sort.
+    let inProgress := (← get).datatypesInProgress
+    if (sortSymbols keySort (sortSymbols valueSort {})).toList.any inProgress.contains then
+      throwError (MessageData.tagged sortRefusalTag
+        m!"crush: a total map from{indentExpr key}\nto{indentExpr value}\nis part of the \
+          definition of its own component type.")
+    let k ← TranslateM.freshSymbol "k"
+    let a ← TranslateM.freshSymbol "a"
+    let read := SMT.Term.app (.symb "select") #[.const a, .const k]
+    let keyWF ← if ← isEmptyType key then pure (some (.lit (.bool false)))
+      else wfCondition key (.const k)
+    let valueWF ← if ← isEmptyType value then pure (some (.lit (.bool false)))
+      else wfCondition value read
+    let pad? ← if keyWF.isNone then pure none else do
+      let pad ← TranslateM.freshSymbol "pad"
+      TranslateM.emitCommand (.declFun pad #[] valueSort)
+      markFunDeclared pad
+      pure (some pad)
+    let body? : Option SMT.Term := match keyWF, pad?, valueWF with
+      | some kw, some pad, some vw => some (smt| (ite $kw $vw (= $read $(SMT.Term.const pad))))
+      | some kw, some pad, none => some (smt| (or $kw (= $read $(SMT.Term.const pad))))
+      | _, _, vw => vw
+    let wf? ← match body? with
+      | none => pure none
+      | some body =>
+        let wf ← TranslateM.freshSymbol "wf_map"
+        TranslateM.emitCommand (.defFun false wf
+          #[(a, .app (.symb "Array") #[keySort, valueSort])] (.app (.symb "Bool") #[])
+          (.forallE #[(k, keySort)] body))
+        markFunDeclared wf
+        pure (some wf)
+    let enc : TotalMapEncoding := { keySort, valueSort, wf?, pad? }
+    modify fun st => { st with
+      totalMaps := st.totalMaps.push (keySort, valueSort, keyOwner, valueOwner, enc) }
+    return enc
+
+  /-- The owner of a datatype field or array element of type `ty`; `none` for a proof. -/
+  partial def componentOwner (ty : Expr) : TranslateM (Option EncodingOwner) := do
+    if ← isProp ty then return none
+    return some (← encodingOwner ty)
+
+  /-- Record that `inst` declared the datatype or finite-array sort `name`, whose fields or
+  element have the sorts and owners `components`. -/
+  partial def recordSharedDeclaration (name : String) (inst : Expr)
+      (components : Array (SSort × Option EncodingOwner)) : TranslateM Unit :=
+    modify fun st => { st with
+      sharedComponents := st.sharedComponents.insert name (inst, components)
+      sharedInstances := st.sharedInstances.insert inst name }
+
+  /-- Structural keys unfold reducible definitions, so instances written differently, such as
+  `Box AsNat` and `Box AsInt` with `abbrev AsNat := Wrap` and `abbrev AsInt := Wrap`, can share
+  one datatype or finite-array sort. Its selectors and guard read the components in the
+  declaring instance's encoding, so refuse `inst` unless its components agree with it. -/
+  partial def checkSharedInstance (name : String) (inst : Expr)
+      (components : TranslateM (Array (SSort × Option EncodingOwner))) : TranslateM Unit := do
+    -- Not recorded while still being declared; recursive uses repeat the same parameters.
+    let some (declaring, expected) := (← get).sharedComponents[name]? | return
+    let saved := (← get).sharedInstances
+    if saved.contains inst then return
+    -- Recursive fields mention `inst` again.
+    modify fun st => { st with sharedInstances := st.sharedInstances.insert inst name }
+    let restore := modify fun st => { st with sharedInstances := saved }
+    let actual ← tryCatchRuntimeEx components fun e => do restore; throw e
+    let agree ← if actual.size != expected.size then pure false else
+      (actual.zip expected).allM fun ((s₁, o₁), (s₂, o₂)) => do
+        if s₁ != s₂ then return false
+        match o₁, o₂ with
+        | some o₁, some o₂ => ownersAgree o₁ o₂
+        | none, none => return true
+        | _, _ => return false
+    unless agree do
+      restore
+      throwError (encodingConflict
+        m!"crush: the types{indentExpr inst}\nand{indentExpr declaring}\nshare the SMT sort \
+          `{name}`, but encode their components differently.")
+
+  /-- `checkSharedInstance` for the datatype `n` at `levels` and `typeArgs`, sort `name`. -/
+  partial def checkSharedDatatype (name : String) (n : Name) (levels : List Level)
+      (typeArgs : Array Expr) : TranslateM Unit :=
+    checkSharedInstance name (mkAppN (mkConst n levels) typeArgs) do
+      let mut components := #[]
+      for ctorName in (← getConstInfoInduct n).ctors do
+        let ctorTy ← instantiateCtorType ctorName levels typeArgs
+        components := components ++ (← forallTelescopeReducing ctorTy fun args _ =>
+          args.mapM fun a => do
+            let ty ← inferType a
+            return (← emitSort ty, ← componentOwner ty))
+      return components
+
   /-- Declare a supported inductive as an SMT datatype (idempotent); return its
   sort symbol. One SMT constructor per Lean constructor, positional selectors.
 
@@ -1320,6 +1616,7 @@ mutual
     -- and selectors. `exprs` normalizes the levels of the head constant.
     let memberKey (m : Name) : StructuralKey := datatypeKey m levels typeArgs
     if let some name ← TranslateM.structuralSymbol? (memberKey n) then
+      checkSharedDatatype name n levels typeArgs
       return name
     -- Emit the complete Lean mutual block together: selectors and validity
     -- predicates can reference sibling sorts. Shared levels and parameters key each member.
@@ -1332,33 +1629,43 @@ mutual
       TranslateM.recordSymbolExpr mSort (mkAppN (mkConst m levels) typeArgs)
       markSortDeclared mSort
       memberSorts := memberSorts.push (m, mSort)
+    for (_, mSort) in memberSorts do
+      modify fun st => { st with datatypesInProgress := st.datatypesInProgress.insert mSort }
     let mut dtInfos : Array (String × Nat × DatatypeDecl) := #[]
     let mut memberWF : Array (String × Array (String × Array (String × Expr))) := #[]
+    let mut memberComponents : Array (Name × String × Array (SSort × Option EncodingOwner)) := #[]
     for (m, mSort) in memberSorts do
       let miv ← getConstInfoInduct m
       let mut ctorDecls : Array CtorDecl := #[]
       -- Field descriptors for the wf axiom: per ctor, the selectors needing a guard.
       let mut wfParts : Array (String × Array (String × Expr)) := #[]
+      let mut components : Array (SSort × Option EncodingOwner) := #[]
       for ctorName in miv.ctors do
         let ctorSym ← reserveCtorSymbol mSort ctorName
         -- Specialize fields at the datatype's levels and parameters before
         -- translating their sorts.
         let ctorTy ← instantiateCtorType ctorName levels typeArgs
-        let (selDecls, guards) ← forallTelescopeReducing ctorTy fun args _ => do
+        let (selDecls, guards, comps) ← forallTelescopeReducing ctorTy fun args _ => do
           let mut sels : Array (String × SSort) := #[]
           let mut gs : Array (String × Expr) := #[]
+          let mut comps : Array (SSort × Option EncodingOwner) := #[]
           for i in [0:args.size] do
             let fieldTy ← inferType args[i]!
             let s ← emitSort fieldTy
             let selName ← reserveSelSymbol mSort ctorName i
             sels := sels.push (selName, s)
+            comps := comps.push (s, ← componentOwner fieldTy)
             if (← needsWFGuard fieldTy) then
               gs := gs.push (selName, fieldTy)
-          return (sels, gs)
+          return (sels, gs, comps)
         ctorDecls := ctorDecls.push { name := ctorSym, selDecls }
         wfParts := wfParts.push (ctorSym, guards)
+        components := components ++ comps
       dtInfos := dtInfos.push (mSort, 0, { ctors := ctorDecls })
       memberWF := memberWF.push (mSort, wfParts)
+      memberComponents := memberComponents.push (m, mSort, components)
+    for (m, mSort, components) in memberComponents do
+      recordSharedDeclaration mSort (mkAppN (mkConst m levels) typeArgs) components
     TranslateM.emitCommand (.declDatatypes dtInfos)
     -- Reserve predicates before defining the mutual block with define-funs-rec.
     -- Quantified recursive equations can make even unrelated ground queries unknown.
@@ -1371,6 +1678,8 @@ mutual
       wfDefs := wfDefs.push (← datatypeWFDef mSort wfParts)
     unless wfDefs.isEmpty do
       TranslateM.emitCommand (.defFunsRec wfDefs)
+    for (_, mSort) in memberSorts do
+      modify fun st => { st with datatypesInProgress := st.datatypesInProgress.erase mSort }
     let some (_, nSort) := memberSorts.find? (·.1 == n)
       | throwError "crush: internal — `{n}` missing from its own mutual block"
     return nSort
@@ -1386,7 +1695,9 @@ mutual
     let typeArgs ← typeArgs.mapM instantiateMVars
     let levels ← levels.mapM instantiateLevelMVars
     let key := datatypeKey n levels typeArgs
-    if let some name ← TranslateM.structuralSymbol? key then return some name
+    if let some name ← TranslateM.structuralSymbol? key then
+      checkSharedDatatype name n levels typeArgs
+      return some name
     if ← TranslateM.isOpaqueStructural key then return none
     if let some name ← withRefusalRollback (declareDatatype n levels typeArgs) then
       return some name
@@ -1405,6 +1716,20 @@ mutual
     let some sortName ← declareDatatype? n levels typeArgs | return none
     return some (n, levels, typeArgs, sortName)
 
+  /-- `datatypeSort?` for values of type `ty`, when their sort is that datatype, so its
+  selectors and constructors apply. A handler may give `ty` another sort; then this is
+  `none`, and no unused datatype is declared. -/
+  partial def valueDatatypeSort? (ty : Expr) :
+      TranslateM (Option (Name × List Level × Array Expr × String)) := do
+    let ty ← instantiateMVars ty
+    if (← finiteArrayElem? (← whnf ty)).isSome then return none
+    let some claim ← claimedSort? ty | datatypeSort? ty
+    -- Only a type sharing the built-in encoding of its own normal form uses its selectors.
+    unless claim.owner == .builtin (← whnf ty) do return none
+    let some (n, levels, typeArgs) ← supportedDatatypeType? ty | return none
+    let some name ← TranslateM.structuralSymbol? (datatypeKey n levels typeArgs) | return none
+    return if claim.sort == .app (.symb name) #[] then some (n, levels, typeArgs, name) else none
+
   /-- Whether values of `ty` occupy a *proper subset* of their SMT sort, so a
   quantifier over them needs a guard. True for `Nat` (encoded as `Int`) and for any
   datatype that transitively contains such a field.
@@ -1415,7 +1740,13 @@ mutual
   inner product even though the outer product has already been visited. -/
   partial def needsWFGuard (ty : Expr) (visiting : Std.HashSet Expr := {}) :
       TranslateM Bool := do
-    let ty ← whnf ty
+    let written ← instantiateMVars ty
+    if let some claim ← claimedSort? written then
+      match claim.encoding with
+      | .full _ => return false
+      | .sameAs other => return ← needsWFGuard other visiting
+      | .totalMap key value _ => return (← declareTotalMap key value).wf?.isSome
+    let ty ← whnf written
     if ty.isConstOf ``Nat then return true
     if let some elem ← finiteArrayElem? ty then
       return ← finiteArraySortSelected ty elem
@@ -1496,9 +1827,17 @@ mutual
     }
 
   /-- The well-formedness condition on an SMT term of Lean type `ty`: `≥ 0` for
-  `Nat`, `wf_T` for a guarded datatype, `none` when nothing is needed. -/
+  `Nat`, `wf_T` for a guarded datatype, `none` when nothing is needed. A type a handler
+  claims follows its `SortEncoding`, before any built-in encoding. -/
   partial def wfCondition (ty : Expr) (t : SMT.Term) : TranslateM (Option SMT.Term) := do
-    let ty ← whnf ty
+    let written ← instantiateMVars ty
+    if let some claim ← claimedSort? written then
+      match claim.encoding with
+      | .full _ => return none
+      | .sameAs other => return ← wfCondition other t
+      | .totalMap key value _ =>
+        return (← declareTotalMap key value).wf?.map fun wf => .app (.symb wf) #[t]
+    let ty ← whnf written
     if ty.isConstOf ``Nat then
       return some (smt| (>= $t 0))
     if let some elem ← finiteArrayElem? ty then
@@ -1557,22 +1896,8 @@ mutual
       if let some vname ← TranslateM.boundVar? fid then
         return .const vname
     let (fn, args) := getAppFnArgs' e
-    -- General handlers retain first refusal over all built-in mappings.
-    if ← hasTranslationHandlers then
-      if let some t ← runHandlers (← getTranslationHandlers) fn args then
-        return t
-    -- Dispatch targeted lowerings after general overrides.
-    if let .const head _ := fn then
-      if ← hasLoweringsFor head then
-        if let some t ← runHandlers (← getLoweringsFor head) fn args then
-          return t
-    -- Use immediate result heads or syntactic dependent codomains; aliases remain distinct.
-    if ← hasResultLowerings then
-      let ty ← inferType e
-      if let some resultHead ← resultHead? ty then
-        if ← hasResultLoweringsFor resultHead then
-          if let some t ← runHandlers (← getResultLoweringsFor resultHead) fn args then
-            return t
+    if let some t ← registeredHandlers? e fn args then
+      return t
     let logicalClassProjection ← isLogicalClassProjection fn
     -- Expose the selected instance for partial logical projections before HO
     -- encoding turns the remaining predicate into a function value.
@@ -1588,11 +1913,15 @@ mutual
     if let some t ← hoTerm? e then
       return t
     match ← structural? e with
-    | some t => return t
+    | some t =>
+      registerArgEncodings fn args
+      return t
     | none =>
       if let some t ← ctorApp? fn args then
+        registerArgEncodings fn args
         return t
       if let some t ← projApp? fn args then
+        registerArgEncodings fn args
         return t
       -- Only intrinsically logical fields expose instance semantics; data
       -- projections merely instantiated at Bool do not qualify.
@@ -1618,6 +1947,69 @@ mutual
         if let some t ← primitiveProjection? structName idx structArg args then
           return t
       defaultApp fn args
+
+  /-- Registered handlers for `e = fn args`: general handlers retain first refusal over
+  all built-in mappings, then lowerings for `fn`'s head, then result lowerings. -/
+  partial def registeredHandlers? (e fn : Expr) (args : Array Expr) :
+      TranslateM (Option SMT.Term) := do
+    if ← hasTranslationHandlers then
+      if let some t ← runHandlers (← getTranslationHandlers) fn args then
+        registerHandledEncodings e fn args
+        return some t
+    if let .const head _ := fn then
+      if ← hasLoweringsFor head then
+        if let some t ← runHandlers (← getLoweringsFor head) fn args then
+          registerHandledEncodings e fn args
+          return some t
+    -- Use immediate result heads or syntactic dependent codomains; aliases remain distinct.
+    if ← hasResultLowerings then
+      let ty ← inferType e
+      if let some resultHead ← resultHead? ty then
+        if ← hasResultLoweringsFor resultHead then
+          if let some t ← runHandlers (← getResultLoweringsFor resultHead) fn args then
+            registerHandledEncodings e fn args
+            return some t
+    return none
+
+  /-- A handler's result is in the encoding of `e`'s own type, which consumers may read as a
+  definitionally equal type: resolve it, and the encodings of its arguments. -/
+  partial def registerHandledEncodings (e fn : Expr) (args : Array Expr) : TranslateM Unit := do
+    registerArgEncodings fn args
+    resolveEncoding (← inferType e)
+
+  /-- An operation reads each argument in the encoding of the parameter type it expects.
+  Where that type differs from the argument's own, resolve both, so conflicting encodings of
+  types Lean passes values between are refused. -/
+  partial def registerArgEncodings (fn : Expr) (args : Array Expr) : TranslateM Unit := do
+    unless ← hasSortHandlers do return
+    let mut fnTy ← inferType fn
+    for arg in args do
+      unless fnTy.isForall do fnTy ← whnf fnTy
+      let .forallE _ dom body bi := fnTy | return
+      fnTy := body.instantiate1 arg
+      if bi.isInstImplicit then continue
+      let dom ← instantiateMVars dom
+      let argTy ← instantiateMVars (← inferType arg)
+      if argTy == dom then continue
+      resolveEncoding dom
+      resolveEncoding argTy
+
+  /-- Resolve the encoding of the type `ty` of a value: its handler claim, and the check of
+  shared datatype and finite-array declarations. Only an encoding conflict propagates; a
+  type crush cannot translate is left to the value's consumers, as before. -/
+  partial def resolveEncoding (ty : Expr) : TranslateM Unit := do
+    let ty ← instantiateMVars ty
+    if (← get).resolvedEncodings.contains ty then return
+    if ty.isSort || ty.hasLooseBVars || (← isProp ty) then return
+    let saved ← Meta.saveState
+    let previous ← get
+    try
+      discard <| emitSort ty
+      modify fun st => { st with resolvedEncodings := st.resolvedEncodings.insert ty }
+    catch e =>
+      saved.restore
+      set previous
+      if isEncodingConflict e then throw e
 
   /-- The first of `handlers` to claim `fn args`. A handler that declines an argument
   mentioning an SMT `let` variable is retried with the values substituted, which is the
@@ -1683,8 +2075,6 @@ mutual
     let saved ← Meta.saveState
     let previous ← get
     let rollback : TranslateM Unit := do saved.restore; set previous
-    let smtValue? ← try some <$> emitTerm value catch _ => pure none
-    let some smtValue := smtValue? | rollback; return none
     let smtName ← TranslateM.freshSymbol "let"
     let expanded ← TranslateM.expandLets value
     let outerLets := (← get).letValues
@@ -1699,7 +2089,13 @@ mutual
           !outerLets.keys.any (isBoundRefusalOf ex ·)
         return .error (ex, retry)
     match attempt with
-    | .ok smtBody => return some (.letE #[(smtName, smtValue)] smtBody)
+    | .ok smtBody =>
+      -- The value is translated only if a use survives lowering, so an erased value
+      -- declares no symbols and asserts no facts.
+      unless smtBody.mentions smtName do return some smtBody
+      let smtValue? ← try some <$> emitTerm value catch _ => pure none
+      let some smtValue := smtValue? | rollback; return none
+      return some (.letE #[(smtName, smtValue)] smtBody)
     | .error (ex, retry) =>
       rollback
       if retry then return none
@@ -1874,9 +2270,7 @@ mutual
     let .const pn _ := fn | return none
     let some info ← getProjectionFnInfo? pn | return none
     let some structArg := args[info.numParams]? | return none
-    let structTy ← whnf (← inferType structArg)
-    if (← finiteArrayElem? structTy).isSome then return none
-    let some (n, _, _, sortName) ← datatypeSort? structTy | return none
+    let some (n, _, _, sortName) ← valueDatatypeSort? (← inferType structArg) | return none
     unless n == (← getConstInfoCtor info.ctorName).induct do return none
     let sel ← reserveSelSymbol sortName info.ctorName info.i
     let extraArgs := args.extract (info.numParams + 1) args.size
@@ -1885,7 +2279,7 @@ mutual
     return some (.app (.symb sel) (#[sarg] ++ sextra))
 
   /-- Translate `.proj S i s` (applied to `args`) as the projection function of field
-  `i`, through `projApp?` or, for an opaque structure, `defaultApp`. It does not
+  `i`: through its registered handlers, `projApp?`, or `defaultApp`. It does not
   re-enter `emitTerm`, which could fold the application back into a primitive
   projection. -/
   partial def primitiveProjection? (structName : Name) (idx : Nat) (structArg : Expr)
@@ -1897,6 +2291,7 @@ mutual
     let projected := mkAppN (← mkProjection structArg field) args
     let fn := projected.getAppFn
     let args := projected.getAppArgs
+    if let some t ← registeredHandlers? projected fn args then return some t
     if let some t ← projApp? fn args then return some t
     return some (← defaultApp fn args)
 
@@ -1908,9 +2303,8 @@ mutual
     let .const cn _ := fn | return none
     let env ← getEnv
     let some (.ctorInfo ci) := env.find? cn | return none
-    let resTy ← whnf (← inferType (mkAppN fn args))
-    if (← finiteArrayElem? resTy).isSome then return none
-    let some (n, _, _, sortName) ← datatypeSort? resTy | return none
+    let some (n, _, _, sortName) ← valueDatatypeSort? (← inferType (mkAppN fn args))
+      | return none
     unless n == ci.induct do return none
     let valueArgs := args.extract ci.numParams args.size
     let sargs ← valueArgs.mapM emitTerm
@@ -2293,8 +2687,13 @@ mutual
       let instanceArg ← instantiateMVars instanceArg
       Meta.withTransparency .instances <| Meta.reduceAll instanceArg
     let argTypes ← valueArgs.mapM fun a => do instantiateMVars (← inferType a)
+    -- Structural keys reduce abbreviations, but a handler may encode an abbreviation
+    -- differently, so the SMT signature is part of the identity.
+    let argSorts ← argTypes.mapM emitSort
+    let resSort ← emitSort resTy
     let key : StructuralKey := {
-      tag := s!"function-signature:{partition.types.size}:{instanceKeys.size}:{argTypes.size}"
+      tag := s!"function-signature:{partition.types.size}:{instanceKeys.size}:{argTypes.size}:\
+        {argSorts.map toString}:{resSort}"
       exprs := #[fn] ++ instanceKeys
       typeExprs := partition.types ++ argTypes ++ #[resTy] }
     let hint ← headHint fn
@@ -2303,16 +2702,19 @@ mutual
       TranslateM.recordSymbolExpr name
         (← defaultReplayHead fn args partition.valuePositions)
     if !(← declaredFun name) then
-      let argSorts ← valueArgs.mapM (fun a => do emitSort (← inferType a))
-      let resSort ← emitSort resTy
       TranslateM.emitCommand (.declFun name argSorts resSort)
       markFunDeclared name
       -- Erasing a proof argument can enlarge the domain of a partial Lean
-      -- function. Extending it to a possibly empty result carrier is not sound.
-      -- Until its preconditions are carried by the function signature, refuse
-      -- this case instead of asserting an unconditional result inhabitant.
-      if !(← knownNonemptyCarrier resTy) && (← args.anyM fun a => isProof a) then
-        throwError "crush: cannot translate a possibly empty result type after erasing proof arguments: {resTy}"
+      -- function, and a head or erased argument over an opened hypothesis exists only
+      -- where that hypothesis holds. Extending either to a possibly empty result
+      -- carrier is not sound. Until its preconditions are carried by the function
+      -- signature, refuse this case instead of asserting an unconditional result
+      -- inhabitant.
+      unless ← knownNonemptyCarrier resTy do
+        let erased := #[fn] ++ partition.types ++ partition.instances
+        if (← args.anyM fun a => isProof a) ||
+            (← erased.anyM fun e => return !(← openedLocals e).2.isEmpty) then
+          throwError "crush: cannot translate a possibly empty result type after erasing proof arguments: {resTy}"
       emitResultWF name argSorts argTypes resTy
     -- Function arguments must inhabit their arrow sort; eta-expand named functions
     -- instead of passing first-order symbols where function values are expected.
@@ -2350,5 +2752,30 @@ mutual
     | .fvar fid => return nameHint (← fid.getUserName)
     | _ => return "f"
 end
+
+/-- What a lowering for `lookup` needs to read a map of type `ty` as an SMT array: the key
+and value sorts, the key guard and the padding. `none` unless `ty` uses a total-map
+encoding whose lookup is definitionally equal to `lookup`. A lowering must keep every map
+it builds valid: a valid value at each Lean key and the padding at every other key. -/
+structure TotalMapView where
+  keySort : SSort
+  valueSort : SSort
+  /-- The condition that an SMT key stands for a Lean key, when some do not. -/
+  keyGuard : SMT.Term → TranslateM (Option SMT.Term)
+  pad? : Option SMT.Term
+
+partial def totalMapEncoding? (ty lookup : Expr) : TranslateM (Option TotalMapView) := do
+  let some claim ← claimedSort? ty | return none
+  match claim.encoding with
+  | .sameAs other => totalMapEncoding? other lookup
+  | .full _ => return none
+  | .totalMap key value claimed =>
+    unless ← withNewMCtxDepth (withTransparency .all (isDefEq claimed lookup)) do
+      return none
+    let enc ← declareTotalMap key value
+    return some {
+      keySort := enc.keySort, valueSort := enc.valueSort
+      keyGuard := fun t => wfCondition key t
+      pad? := enc.pad?.map .const }
 
 end Crush

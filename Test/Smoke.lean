@@ -79,7 +79,11 @@ def succHandler : TranslationHandler := fun ctx => do
 
 -- Sugar handlers.
 crush_map Nat.add => "+"
-crush_map_sort Nat => "Int"
+/-- Represents exactly the SMT integers. -/
+structure SmokeInt where
+  value : Int
+
+crush_map_sort SmokeInt => "Int"
 
 -- The attribute-registered and sugar-registered term handlers are present, and
 -- `crush_map_sort` uses the independent sort-handler registry.
