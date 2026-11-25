@@ -120,11 +120,25 @@ structure TotalMapEncoding where
   pad? : Option String := none
   deriving Inhabited
 
+/-- Declarations shared by the total maps encoded as one array sort. -/
+structure TotalMapSort where
+  /-- Bound names of the guard's key and array, the same in every guard of the sort so that
+      equal guards print equally. -/
+  key : String
+  array : String
+  /-- The padding value, never guarded: any value of the sort serves every map. -/
+  pad? : Option String := none
+  /-- `wf_map` predicates by printed body. -/
+  guards : Std.HashMap String String := {}
+  deriving Inhabited
+
 /-- A sort handler's encoding of a type, resolved. -/
 structure SortClaim where
   sort : SMT.SSort
   encoding : SortEncoding
   owner : EncodingOwner
+  /-- The key, value and lookup of a `.totalMap` encoding, directly or through `.sameAs`. -/
+  totalMap? : Option (Expr × Expr × Expr) := none
   deriving Inhabited
 
 /-- The value of an SMT `let` variable in scope. -/
@@ -229,7 +243,7 @@ structure TranslateState where
   /-- Types whose encodings `resolveEncoding` has resolved. -/
   resolvedEncodings : Std.HashSet Expr := {}
   /-- Total-map encodings declared so far, one per key and value sorts and agreeing owners. -/
-  totalMaps : Array (SMT.SSort × SMT.SSort × EncodingOwner × EncodingOwner × TotalMapEncoding) := #[]
+  totalMapSorts : Std.HashMap String TotalMapSort := {}
   /-- The `define-sort` synonyms emitted so far: arity and body. -/
   sortSynonyms : Std.HashMap String (Nat × SMT.SSort) := {}
   /-- Sort symbols in claimed sorts, which a later synonym would reinterpret. -/

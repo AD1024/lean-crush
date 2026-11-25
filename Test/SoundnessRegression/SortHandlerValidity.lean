@@ -348,6 +348,22 @@ opaque weight : Bit → Int
 
 theorem bit_alias_claimed (s : Bit) : weight s + 0 = weight s := by crush
 
+/-! Handlers that keep naming larger types are cut off at `maxRecDepth` nested encodings. -/
+
+def Tower (_ : Nat) : Type := Int
+
+@[crush_translate_sort]
+def towerSort : SortHandler := fun ctx => do
+  let .const ``Tower _ := ctx.fn | return none
+  let #[n] := ctx.args | return none
+  return some (.sameAs (mkApp (mkConst ``Tower) (mkNatSucc n)))
+
+opaque OnTower : Tower 0 → Prop
+
+/-- error: crush: sort handlers nest more than 512 encodings to encode -/
+#guard_msgs(error, substring := true) in
+example (x : Tower 0) : OnTower x := by crush
+
 /-! ## Total maps
 
 `.totalMap` encodes a map as an SMT array with a guard: a valid value at every Lean key and

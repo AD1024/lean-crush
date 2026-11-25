@@ -849,17 +849,17 @@ private def checkSortClosed (ty : Expr) : TranslateM Unit :=
   refuseBoundDependency ty "crush: cannot translate a sort depending on a bound variable:"
 
 /-- Add the sort symbols of `s` to `acc`. -/
-private partial def sortSymbols : SSort → Std.HashSet String → Std.HashSet String
+private def sortSymbols : SSort → Std.HashSet String → Std.HashSet String
   | .app id args, acc =>
     let acc := if let .symb name := id then acc.insert name else acc
-    args.foldl (fun acc arg => sortSymbols arg acc) acc
+    args.attach.foldl (fun acc ⟨arg, _⟩ => sortSymbols arg acc) acc
   | .bvar _, acc => acc
 
 /-- Whether two encodings of one sort read values the same way. Built-in encodings of
 different types agree when both types are checked instances of one datatype or finite-array
 declaration (`checkSharedInstance`). Total-map encodings agree when their lookups are
 definitionally equal and their keys and values agree. -/
-partial def ownersAgree (o₁ o₂ : EncodingOwner) : TranslateM Bool := do
+def ownersAgree (o₁ o₂ : EncodingOwner) : TranslateM Bool := do
   if o₁ == o₂ then return true
   match o₁, o₂ with
   | .builtin t₁, .builtin t₂ =>
@@ -871,6 +871,67 @@ partial def ownersAgree (o₁ o₂ : EncodingOwner) : TranslateM Bool := do
     return (← ownersAgree k₁ k₂) && (← ownersAgree v₁ v₂) &&
       (← withNewMCtxDepth (withTransparency .all (isDefEq l₁ l₂)))
   | _, _ => return false
+
+/-- The condition on the entry `read` of an SMT array that encodes a function defined on the
+indices satisfying `inside`: a valid value there and `pad` elsewhere, so each function has
+exactly one array. Finite arrays and total maps both use it. -/
+def paddedEntry (read inside pad : SMT.Term) (valueWF? : Option SMT.Term) : SMT.Term :=
+  let outside := (smt| (= $read $pad))
+  match inside, valueWF? with
+  | .lit (.bool false), _ => outside
+  | _, none => (smt| (or $inside $outside))
+  | _, some (.lit (.bool false)) => (smt| (and (not $inside) $outside))
+  | _, some wf => (smt| (and (=> $inside $wf) (=> (not $inside) $outside)))
+
+/-- Declare the guard of the total maps encoded as `(Array keySort valueSort)`. `keyWF` and
+`valueWF` build the guards of a key and of a value; `none` means unguarded, and an empty
+type's guard is `false`. Maps of one array sort share `pad`, and equal guards share one
+`wf_map`, so translating the components again never reuses a guard they do not have. -/
+def declareTotalMapGuard (keySort valueSort : SSort)
+    (keyWF valueWF : SMT.Term → TranslateM (Option SMT.Term)) :
+    TranslateM TotalMapEncoding := do
+  let arraySort := SSort.app (.symb "Array") #[keySort, valueSort]
+  let sortKey := toString arraySort
+  let names ← match (← get).totalMapSorts[sortKey]? with
+    | some info => pure info
+    | none =>
+      let info : TotalMapSort :=
+        { key := ← TranslateM.freshSymbol "k", array := ← TranslateM.freshSymbol "a" }
+      modify fun st => { st with totalMapSorts := st.totalMapSorts.insert sortKey info }
+      pure info
+  let k := SMT.Term.const names.key
+  let read := (smt| (select $(SMT.Term.const names.array) $k))
+  let keyWF? ← keyWF k
+  let valueWF? ← valueWF read
+  let mut info := (← get).totalMapSorts[sortKey]?.getD names
+  let pad? ← match keyWF?, info.pad? with
+    | none, _ => pure none
+    | some _, some pad => pure (some pad)
+    | some _, none =>
+      let pad ← TranslateM.freshSymbol "pad"
+      TranslateM.emitCommand (.declFun pad #[] valueSort)
+      markFunDeclared pad
+      pure (some pad)
+  if pad?.isSome then info := { info with pad? }
+  let body? := match keyWF?, pad? with
+    | some inside, some pad => some (paddedEntry read inside (.const pad) valueWF?)
+    | _, _ => valueWF?
+  let wf? ← match body? with
+    | none => pure none
+    | some body =>
+      let body := SMT.Term.forallE #[(info.key, keySort)] body
+      let printed := toString body
+      match info.guards[printed]? with
+      | some wf => pure (some wf)
+      | none =>
+        let wf ← TranslateM.freshSymbol "wf_map"
+        TranslateM.emitCommand (.defFun false wf #[(info.array, arraySort)]
+          (.app (.symb "Bool") #[]) body)
+        markFunDeclared wf
+        info := { info with guards := info.guards.insert printed wf }
+        pure (some wf)
+  modify fun st => { st with totalMapSorts := st.totalMapSorts.insert sortKey info }
+  return { keySort, valueSort, wf?, pad? }
 
 mutual
   /-- Sort translation. Interpreted Lean types map to SMT theory sorts; supported
@@ -1016,6 +1077,12 @@ mutual
     if (← get).claimsInProgress.contains e then
       throwError (MessageData.tagged sortRefusalTag
         m!"crush: the sort handler for{indentExpr e}\nneeds the encoding of that type itself.")
+    -- Handlers may name ever larger types (`Tower n` encoded like `Tower (n + 1)`).
+    let limit := maxRecDepth.get (← getOptions)
+    if let some outer := (← get).claimsInProgress[0]? then
+      if (← get).claimsInProgress.size ≥ limit then
+        throwError (MessageData.tagged sortRefusalTag
+          m!"crush: sort handlers nest more than {limit} encodings to encode{indentExpr outer}")
     let offered : TranslateM (Option SortClaim) := do
       match ← trySortHandlers (← getSortHandlers) e with
       | some enc => some <$> resolveClaim e enc
@@ -1037,15 +1104,15 @@ mutual
   types, and operations read them in the encoding of the type they expect. So all of these
   types must give a sort they share the same owner. -/
   partial def resolveClaim (e : Expr) (enc : SortEncoding) : TranslateM SortClaim := do
-    let (sort, owner) ← match enc with
+    let (sort, owner, totalMap?) ← match enc with
       | .sameAs ty =>
         let ty ← instantiateMVars ty
         unless !ty.hasLooseBVars && (← isType ty) do
           throwError (MessageData.tagged sortRefusalTag
             m!"crush: a sort handler encodes{indentExpr e}\nlike{indentExpr ty}\nwhich is \
               not a type.")
-        pure (← emitSort ty, ← encodingOwner ty)
-      | .full s => pure (s, .handler e)
+        pure (← emitSort ty, ← encodingOwner ty, (← claimedSort? ty).bind (·.totalMap?))
+      | .full s => pure (s, .handler e, none)
       | .totalMap key value lookup =>
         let key ← instantiateMVars key
         let value ← instantiateMVars value
@@ -1066,7 +1133,8 @@ mutual
               type{indentExpr expected}")
         let enc ← declareTotalMap key value
         pure (.app (.symb "Array") #[enc.keySort, enc.valueSort],
-          .totalMap lookup (← encodingOwner key) (← encodingOwner value))
+          .totalMap lookup (← encodingOwner key) (← encodingOwner value),
+          some (key, value, lookup))
     let nf ← whnf e
     -- Register the normal form's own handler encoding first, even if `nf` is not mentioned.
     if nf != e then discard <| claimedSort? nf
@@ -1078,7 +1146,7 @@ mutual
         registerEncoding e nf builtin (.builtin nf)
     registerEncoding e nf resolved owner
     modify fun st => { st with claimedSortSymbols := sortSymbols resolved st.claimedSortSymbols }
-    return { sort, encoding := enc, owner }
+    return { sort, encoding := enc, owner, totalMap? }
 
   /-- The sort of `nf`'s built-in encoding if it may be `target`: a theory sort, or a sort
   crush has already generated. A sort generated later has a fresh name, so it differs. -/
@@ -1463,16 +1531,13 @@ mutual
       let data := SMT.Term.app (.symb enc.dataSel) #[x]
       let value := (smt| (select $data $i))
       let inside := (smt| (and (>= $i 0) (< $i $len)))
-      let outsideCanonical := (smt| (= $value $(SMT.Term.const enc.sentinel)))
+      let sentinel := SMT.Term.const enc.sentinel
+      -- An empty element type forces length 0, so every index is outside.
       let pointwise ←
         if ← isEmptyType elem then
-          pure outsideCanonical
+          pure (paddedEntry value (.lit (.bool false)) sentinel none)
         else
-          match ← wfCondition elem value with
-          | none => pure (smt| (or $inside $outsideCanonical))
-          | some elemWF =>
-            pure (smt| (and (=> $inside $elemWF)
-                            (=> (not $inside) $outsideCanonical)))
+          pure (paddedEntry value inside sentinel (← wfCondition elem value))
       let lengthWF :=
         if ← isEmptyType elem then (smt| (= $len 0)) else (smt| (>= $len 0))
       let body := (smt| (and $lengthWF
@@ -1482,20 +1547,11 @@ mutual
         (.app (.symb "Bool") #[]) body)
     return enc
 
-  /-- The array encoding of total maps from `key` to `value`, declared once per key and value
-  sorts and owners. A valid array holds a valid value at every Lean key and `pad` at every
-  other key, so each Lean map has exactly one array. `pad` is never guarded: `Empty → Empty`
-  has one function, yet no valid value to pad with. -/
+  /-- The array encoding of total maps from `key` to `value` (`declareTotalMapGuard`), with
+  the guards of these component types. -/
   partial def declareTotalMap (key value : Expr) : TranslateM TotalMapEncoding := do
     let keySort ← emitSort key
     let valueSort ← emitSort value
-    let keyOwner ← encodingOwner key
-    let valueOwner ← encodingOwner value
-    -- Owners that agree share one `pad`: Lean equates their maps.
-    for (ks, vs, ko, vo, enc) in (← get).totalMaps do
-      if ks == keySort && vs == valueSort && (← ownersAgree ko keyOwner) &&
-          (← ownersAgree vo valueOwner) then
-        return enc
     -- A guard over a datatype still being declared would reference its undefined `wf`.
     -- The refusal makes `declareDatatype?` roll that datatype back to an opaque sort.
     let inProgress := (← get).datatypesInProgress
@@ -1503,35 +1559,10 @@ mutual
       throwError (MessageData.tagged sortRefusalTag
         m!"crush: a total map from{indentExpr key}\nto{indentExpr value}\nis part of the \
           definition of its own component type.")
-    let k ← TranslateM.freshSymbol "k"
-    let a ← TranslateM.freshSymbol "a"
-    let read := SMT.Term.app (.symb "select") #[.const a, .const k]
-    let keyWF ← if ← isEmptyType key then pure (some (.lit (.bool false)))
-      else wfCondition key (.const k)
-    let valueWF ← if ← isEmptyType value then pure (some (.lit (.bool false)))
-      else wfCondition value read
-    let pad? ← if keyWF.isNone then pure none else do
-      let pad ← TranslateM.freshSymbol "pad"
-      TranslateM.emitCommand (.declFun pad #[] valueSort)
-      markFunDeclared pad
-      pure (some pad)
-    let body? : Option SMT.Term := match keyWF, pad?, valueWF with
-      | some kw, some pad, some vw => some (smt| (ite $kw $vw (= $read $(SMT.Term.const pad))))
-      | some kw, some pad, none => some (smt| (or $kw (= $read $(SMT.Term.const pad))))
-      | _, _, vw => vw
-    let wf? ← match body? with
-      | none => pure none
-      | some body =>
-        let wf ← TranslateM.freshSymbol "wf_map"
-        TranslateM.emitCommand (.defFun false wf
-          #[(a, .app (.symb "Array") #[keySort, valueSort])] (.app (.symb "Bool") #[])
-          (.forallE #[(k, keySort)] body))
-        markFunDeclared wf
-        pure (some wf)
-    let enc : TotalMapEncoding := { keySort, valueSort, wf?, pad? }
-    modify fun st => { st with
-      totalMaps := st.totalMaps.push (keySort, valueSort, keyOwner, valueOwner, enc) }
-    return enc
+    let guard (ty : Expr) (t : SMT.Term) : TranslateM (Option SMT.Term) := do
+      if ← isEmptyType ty then return some (.lit (.bool false))
+      wfCondition ty t
+    declareTotalMapGuard keySort valueSort (guard key) (guard value)
 
   /-- The owner of a datatype field or array element of type `ty`; `none` for a proof. -/
   partial def componentOwner (ty : Expr) : TranslateM (Option EncodingOwner) := do
@@ -2764,18 +2795,16 @@ structure TotalMapView where
   keyGuard : SMT.Term → TranslateM (Option SMT.Term)
   pad? : Option SMT.Term
 
-partial def totalMapEncoding? (ty lookup : Expr) : TranslateM (Option TotalMapView) := do
+/-- The `TotalMapView` of `ty` for `lookup`, if any. -/
+def totalMapEncoding? (ty lookup : Expr) : TranslateM (Option TotalMapView) := do
   let some claim ← claimedSort? ty | return none
-  match claim.encoding with
-  | .sameAs other => totalMapEncoding? other lookup
-  | .full _ => return none
-  | .totalMap key value claimed =>
-    unless ← withNewMCtxDepth (withTransparency .all (isDefEq claimed lookup)) do
-      return none
-    let enc ← declareTotalMap key value
-    return some {
-      keySort := enc.keySort, valueSort := enc.valueSort
-      keyGuard := fun t => wfCondition key t
-      pad? := enc.pad?.map .const }
+  let some (key, value, claimed) := claim.totalMap? | return none
+  unless ← withNewMCtxDepth (withTransparency .all (isDefEq claimed lookup)) do
+    return none
+  let enc ← declareTotalMap key value
+  return some {
+    keySort := enc.keySort, valueSort := enc.valueSort
+    keyGuard := fun t => wfCondition key t
+    pad? := enc.pad?.map .const }
 
 end Crush
