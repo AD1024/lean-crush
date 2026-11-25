@@ -526,9 +526,11 @@ def ReplayRuleContext.runTactic (ctx : ReplayRuleContext)
   tryCatchRuntimeEx (do
     let goal ← withLCtx {} {} do mkFreshExprMVar closedImplication.type
     let tacticGoal ← introReplayBinders goal.mvarId!
+    -- The tactic's positions belong to the rule's file, not the current one, and linter
+    -- hints such as a deprecated name's replacement panic when placing an edit there.
     let goals ←
       withOptions (fun options =>
-          options.setBool `linter.unusedSimpArgs false) <|
+          (options.setBool `linter.unusedSimpArgs false).setBool `linter.deprecated false) <|
         Tactic.run tacticGoal <|
           Tactic.withSuppressedMessages <|
             Tactic.withoutRecover (evalTactic tactic)

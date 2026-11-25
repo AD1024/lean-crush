@@ -334,10 +334,14 @@ private def proveStepCore (target : Expr) (premises : Array Expr) (rule : String
     let saved ← saveState
     let result ← tryCatchRuntimeEx (do
       let mv ← withLCtx {} {} do mkFreshExprMVar closedImpl.type
-      let gs ← Tactic.run mv.mvarId! <|
-        Tactic.withSuppressedMessages <|
-          Tactic.withoutRecover (evalTactic
-            (← `(tactic| (intros; $tactic))))
+      -- Rule hints are written in another file; see `ReplayRuleContext.runTactic`.
+      let gs ←
+        withOptions (fun options =>
+            (options.setBool `linter.unusedSimpArgs false).setBool `linter.deprecated false) <|
+          Tactic.run mv.mvarId! <|
+            Tactic.withSuppressedMessages <|
+              Tactic.withoutRecover (evalTactic
+                (← `(tactic| (intros; $tactic))))
       if gs.isEmpty then
         let assigned ← instantiateMVars mv
         let proof := mkAppN (mkAppN assigned closedImpl.args) premises
