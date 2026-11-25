@@ -270,8 +270,8 @@ private def checkNativeAxiom (env : Environment) (name : Name) : MetaM Unit := d
     throwError "crush: native-decision axiom `{name}` asserts a computation that evaluates to false"
 
 /-- Native trust applies to the complete proof dependency closure, including
-pre-existing lemmas. The bit-vector-specific option does not authorize arbitrary
-compiler evaluation through the general reflection axioms. -/
+pre-existing lemmas. Every native evaluation is a per-call `_native.<tactic>.ax_*`
+axiom, and the bit-vector-specific option authorizes only `bv_decide`'s. -/
 private def ensureNativeAxiomClosure (snapshot : KernelCheckSnapshot)
     (label : String) (e : Expr) (checked : Std.HashSet Name) :
     MetaM (Std.HashSet Name) := do
@@ -281,8 +281,7 @@ private def ensureNativeAxiomClosure (snapshot : KernelCheckSnapshot)
       if checked.contains axiomName then continue
       let needsBv := isBvDecideAxiomName axiomName
       let isNativeDecision := isNativeDecideAxiomName axiomName
-      let needsNative := isNativeDecision || axiomName == ``Lean.ofReduceBool ||
-        axiomName == ``Lean.ofReduceNat || axiomName == ``Lean.trustCompiler
+      let needsNative := isNativeDecision
       if needsBv && !snapshot.trustBvDecide then
         throwError "crush: {label} depends on native axiom `{axiomName}` through `{name}`; \
           enable `crush.reconstruct.trustBvDecide` to allow bit-vector native evaluation"

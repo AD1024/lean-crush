@@ -452,11 +452,11 @@ theorem must_reject_local_string_searcher
 -- the one-codepoint counterexample U+30000.
 example : ¬ (("𰀀" : String) ≤ "𯿿") := by decide
 
-/-- error: crush: could not prove the goal -/
-#guard_msgs(error, substring := true) in
-theorem must_reject_string_order_domain_mismatch (s : String) (h : s.length = 1) :
-    s ≤ "𯿿" := by
-  crush
+-- Lean orders strings by their UTF-8 bytes, which crush translates with quantified
+-- axioms, so the solver may answer `unknown` instead of giving a model.
+example (s : String) (h : s.length = 1) : True := by
+  fail_if_success have : s ≤ "𯿿" := by crush
+  trivial
 
 -- Lean's empty-pattern replacement is "xax", but SMT `str.replace_all` returns
 -- the input unchanged. A direct lowering would prove this false statement.

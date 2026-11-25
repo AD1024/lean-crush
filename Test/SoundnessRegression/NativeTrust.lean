@@ -2,7 +2,7 @@ import Crush.Solver.Reconstruct
 import Lean.Meta.Native
 
 /-!
-General native reflection and bit-vector certificate checking have separate trust
+General native evaluation and bit-vector certificate checking have separate trust
 policies, including for proofs predating the snapshot. A bv_decide provenance tag
 alone cannot authorize arbitrary Boolean evaluation. Explicit configurations replace
 the native policy without changing the snapshot's declaration boundary.
@@ -13,13 +13,6 @@ open Crush
 
 namespace SoundnessNativeTrust
 
-set_option linter.deprecated false
-
-theorem compilerProof : True := Lean.trustCompiler
-theorem boolReflection (a b : Bool) (h : Lean.reduceBool a = b) : a = b :=
-  Lean.ofReduceBool a b h
-theorem natReflection (a b : Nat) (h : Lean.reduceNat a = b) : a = b :=
-  Lean.ofReduceNat a b h
 theorem nativeProof : 1 + 1 = 2 := by native_decide
 theorem decideNativeProof : 1 + 1 = 2 := by decide +native
 
@@ -52,22 +45,20 @@ private def checkProof (name : Name) (expectedAcceptance : Bool)
     throwError "unexpected native trust result for `{name}`: accepted={accepted}"
 
 run_meta do
-  for name in #[``compilerProof, ``boolReflection, ``natReflection,
-      ``nativeProof, ``decideNativeProof, ``bvProof, ``bvLiteralProof, ``bvTaggedTrue] do
+  for name in #[``nativeProof, ``decideNativeProof, ``bvProof, ``bvLiteralProof,
+      ``bvTaggedTrue] do
     checkProof name false
 
 set_option crush.reconstruct.trustBvDecide true in
 run_meta do
   checkProof ``bvProof true
   checkProof ``bvLiteralProof true
-  for name in #[``compilerProof, ``boolReflection, ``natReflection,
-      ``nativeProof, ``decideNativeProof, ``bvTaggedTrue] do
+  for name in #[``nativeProof, ``decideNativeProof, ``bvTaggedTrue] do
     checkProof name false
 
 set_option crush.reconstruct.trustNativeDecide true in
 run_meta do
-  for name in #[``compilerProof, ``boolReflection, ``natReflection,
-      ``nativeProof, ``decideNativeProof] do
+  for name in #[``nativeProof, ``decideNativeProof] do
     checkProof name true
   checkProof ``bvProof false
   checkProof ``bvLiteralProof false

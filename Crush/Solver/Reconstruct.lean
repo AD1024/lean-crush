@@ -195,6 +195,34 @@ selected local facts; the original goal then proceeds to SMT unchanged. -/
 private def useGlobalSimpPrepass (proofs : Array Expr) : Bool :=
   proofs.size ≤ 6
 
+/-- Whether argument `i` of `head` is instance-implicit, read off `head`'s declared type. -/
+private def instImplicitArg (env : Environment) (head : Expr) (i : Nat) : Bool :=
+  let rec go : Expr → Nat → Bool
+    | .forallE _ _ _ bi, 0 => bi.isInstImplicit
+    | .forallE _ _ body _, i + 1 => go body i
+    | _, _ => false
+  match head with
+  | .const n _ => (env.find? n).any fun info => go info.type i
+  | _ => false
+
+/-- `min (depth e) fuel`, with depth counted as `Expr.approxDepth` does but instance
+arguments counted as leaves. Instance terms say nothing about a goal's size and vary across
+Lean versions, e.g. `BEq Int` may be `instBEqOfDecidableEq` or a projection of
+`Int.instLinearOrderPackage`. -/
+private def depthWithoutInstances (env : Environment) : Nat → Expr → Nat
+  | 0, _ => 0
+  | fuel + 1, e =>
+    let d := depthWithoutInstances env fuel
+    match e with
+    | .app f a =>
+      let argDepth :=
+        if instImplicitArg env f.getAppFn f.getAppNumArgs then 0 else d a
+      max (d f) argDepth + 1
+    | .lam _ t b _ | .forallE _ t b _ => max (d t) (d b) + 1
+    | .letE _ t v b _ => max (max (d t) (d v)) (d b) + 1
+    | .mdata _ b | .proj _ _ b => d b + 1
+    | _ => 0
+
 /-! ## Bounded datatype case search
 
 Try constructor-bearing local values independently, including theory-backed Nat and
@@ -846,7 +874,7 @@ private def witnessFinisherTactics (useGlobalSimp := true) :
   return #[
     (← `(tactic| assumption)),
     (← `(tactic| rfl)),
-    (← `(tactic| (repeat' constructor) <;> rfl)),
+    (← `(tactic| (repeat' constructor!) <;> rfl)),
     (← `(tactic| omega)),
     simpTactic,
     (← `(tactic| decide))]
@@ -979,7 +1007,7 @@ private def trySelectedConstructorSplit (snapshot : KernelCheckSnapshot)
       restoreState saved
       return false
     let useGlobalSimp :=
-      useGlobalSimpPrepass proofs && goalType.approxDepth.toNat ≤ 8
+      useGlobalSimpPrepass proofs && depthWithoutInstances (← getEnv) 9 goalType ≤ 8
     let finishers ←
       if useGlobalSimp then
         preStructuralFinisherTactics
