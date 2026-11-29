@@ -101,6 +101,14 @@ private def resolveFactUniverses (facts : Array Fact) : MetaM (Array Fact) := do
       reconstructionProof := ← fact.reconstructionProof.mapM resolve
       instanceOf := ← fact.instanceOf.mapM resolve }
 
+/-- The `@[irreducible]` definitions of types or type formers that `e` mentions. -/
+private def irreducibleTypeDefs (e : Expr) : MetaM (Array Name) := do
+  let env ← getEnv
+  e.getUsedConstants.filterM fun c => do
+    let some (.defnInfo info) := env.find? c | return false
+    unless (← getReducibilityStatus c) == .irreducible do return false
+    isTypeFormerType info.type
+
 /-- Translate all facts into assertion commands, each `:named` for unsat-core
 provenance, prepended by the declarations they induce. Returns the full script
 (minus `check-sat`) and the final `TranslateState` (for provenance lookup). -/
@@ -150,6 +158,18 @@ def buildScript (cfg : Config) (facts : Array Fact)
         | some prop => pure s!"`{toString (← ppExpr prop)}` ({fact.descr})"
         | none => pure fact.descr
       | none => pure s!"generated command {err.commandIndex}"
+    -- `emitSort` keeps an `@[irreducible]` type definition opaque, as `whnf` does. A fact
+    -- elaborated while it was unfolded uses its values as values of the definition.
+    let irreducibleTypes ← match fact? with
+      | some { prop := some prop, .. } => irreducibleTypeDefs prop
+      | _ => pure #[]
+    unless irreducibleTypes.isEmpty do
+      let names := ", ".intercalate (irreducibleTypes.toList.map (s!"`{·}`"))
+      let plain := " ".intercalate (irreducibleTypes.toList.map toString)
+      throwError "crush: the `@[irreducible]` type definition {names} is used both as an \
+        opaque type and as its definition in {source}. crush keeps `@[irreducible]` type \
+        definitions opaque; unfold them first (for example `unfold {plain} at *`).\n\
+        SMT sort error: {err.message}"
     throwError "crush: internal SMT sort error while translating {source}: \
       {err.message}\nSMT command: {command}"
 

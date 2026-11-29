@@ -44,6 +44,11 @@ def arrowShape? (ty : Expr) : MetaM (Option ArrowShape) := do
     let .forallE _ dom body _ := cur' | break
     if ← isProp dom then
       throwError "crush: cannot translate a proof-domain function type:{indentExpr ty}"
+    -- A type computed by recursion can unfold to arbitrarily many arguments.
+    if args.size ≥ maxSortNesting then
+      throwError (MessageData.tagged sortRefusalTag
+        m!"crush: the function type{indentExpr ty}\ntakes more than {maxSortNesting} \
+          arguments. crush does not translate it.")
     args := args.push dom
     cur := body
   return some { args, res := cur }
