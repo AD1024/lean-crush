@@ -515,7 +515,8 @@ private def callerLevelParams (goal : MVarId) : TacticM (List Name) := goal.with
       names := names ++ [param]
   return names
 
-/-- The quantified fallback query is skipped when less of `crush.timeout` remains. -/
+/-- The quantified fallback query is skipped when less of `crush.timeout` remains (in
+milliseconds). -/
 def fallbackFloorMs : Nat := 1000
 
 /-- How `runCrush` closed its goal, for the excluded-lemma warning. -/
@@ -638,26 +639,31 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
     return none
   -- Saved before the run, so a query that throws still leaves its script on disk.
   Solver.maybeSave cfg script
-  -- `crush.timeout` is a per-call limit: both queries are killed at one deadline,
-  -- and the fallback gets only the time the first query left.
+  -- `crush.timeout` is a per-call limit: both queries are killed at one deadline. The
+  -- weakened query gets at most half of it, so a stall there leaves the fallback time.
+  -- Whole seconds, as z3's `-T` takes them.
   let budget ← Solver.QueryBudget.start cfg
+  let firstLimit :=
+    if reducedFacts.isSome then some (max 1 (cfg.timeout / 2) * 1000) else none
   -- A model of the weakened query is never reported, so it needs only a verdict.
   let firstResult ← prof.time "solve"
-    (Solver.runQuery cfg script (some budget) (getModel := reducedFacts.isNone))
+    (Solver.runQuery cfg script (some budget) (limitMs? := firstLimit)
+      (getModel := reducedFacts.isNone))
   let mut result := firstResult
-  let remainingMs ← budget.remainingMs
   if reducedFacts.isSome then
     match result with
     | .unsat .. =>
       trace[crush.result] "ground-instance query was unsatisfiable; skipped quantified fallback"
     | .sat .. | .unknown .. =>
-      if remainingMs < fallbackFloorMs then
+      let msLeft? ← budget.solverMsLeft
+      if msLeft?.any (· < fallbackFloorMs) then
+        let msLeft := msLeft?.getD 0
         trace[crush.result] "ground-instance query did not close the goal, and only \
-          {remainingMs} ms of the call's deadline remain; skipped quantified fallback"
+          {msLeft} ms of `crush.timeout` remain; skipped quantified fallback"
         if let .sat _ rejected := result then
           let note := if rejected.isEmpty then "" else s!"; {rejected}"
           result := .unknown s!"timeout: the ground-instance query was satisfiable, and \
-            only {remainingMs} ms remained for the quantified query{note}"
+            only {msLeft} ms remained for the quantified query{note}"
       else
         trace[crush.result] "ground-instance query did not close the goal; retrying with \
                              retained quantified templates"
@@ -672,10 +678,10 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
         Solver.maybeSave cfg script
         let fallbackResult ←
           prof.time "solve-fallback"
-            (Solver.runQuery cfg script (some budget) (limitMs? := some remainingMs))
+            (Solver.runQuery cfg script (some budget))
         result := fallbackResult
   match result with
-  | .unsat coreSexp proofSexps =>
+  | .unsat coreSexp proofSexps complete =>
     -- Without a core (not requested, unsupported, or cut off by the deadline),
     -- reconstruction uses every asserted fact.
     let coreIds :=
@@ -720,6 +726,13 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
           throwError m!"crush: cvc5 did not emit an Alethe certificate: {reason}. \
                         Set `crush.reconstruct` to \"auto\" to use core-directed \
                         reconstruction instead."
+        else if proofSexps.isEmpty && !complete then
+          reportRunProfile cfg prof profileContext? "reconstruction-failed"
+            replayLabel "the deadline cut off the Alethe certificate"
+          throwError "crush: cvc5 reported `unsat`, but the call's deadline passed while \
+                      it was printing the Alethe certificate. Increase `crush.timeout`, \
+                      or set `crush.reconstruct` to \"auto\" to use core-directed \
+                      reconstruction instead."
         else if proofSexps.isEmpty then
           reportRunProfile cfg prof profileContext? "reconstruction-failed"
             replayLabel "cvc5 returned no Alethe certificate"

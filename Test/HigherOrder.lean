@@ -211,7 +211,7 @@ theorem must_reject_capture_conflate (g : (Int → Int) → Int)
     (h : ∀ (f : Int → Int), g f = f 0) (n m : Int) :
     g (fun x => x + n) = g (fun x => x + m) := by crush
 
-/-! ## Lambdas with fewer binders than their arity (review round 3, C2)
+/-! ## Lambdas with fewer binders than their arity
 
 `fun x => g (x + 1)` at `Int → Int → Int` has one syntactic binder. Its binder takes
 the first fresh variable, and the body is applied to the rest. -/

@@ -88,7 +88,7 @@ run_meta do
   unless failed do throwError "dependency validation solved a universe constraint"
   checkUnassigned level
 
-/-! ## Datatype sorts are keyed on universe levels (review round 3, S1)
+/-! ## Datatype sorts are keyed on universe levels
 
 `T.{0}` has at most two values and `T.{1}` at least three. Sharing one SMT sort
 between them, or reading the field `Sort v` at the inductive's own parameter `v`,

@@ -114,7 +114,7 @@ attribute, not silently ignored. -/
 #guard_msgs(error, substring := true) in
 @[crush_unfold] opaque noEqns : Nat → Nat
 
-/-! ## Callees of n-ary well-founded definitions (review round 3, C4)
+/-! ## Callees of n-ary well-founded definitions
 
 The body of a well-founded `f7` mentions only its `_unary` worker, so the traversal
 follows the constants of `f7`'s equation lemmas, which expose the marked `g7`. -/

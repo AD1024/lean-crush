@@ -120,7 +120,7 @@ private def fnB : SSort := .app (.symb "FnB") #[]
   | .error error =>
     throw <| IO.userError s!"valid signed comparison aliases failed: {error}"
 
-/-! SMT-LIB n-ary forms (review round 3, C7): `+`, `*`, `-` and `str.++` associate to
+/-! SMT-LIB n-ary forms: `+`, `*`, `-` and `str.++` associate to
 the left, `=>` to the right, and `=` and the comparisons are chainable. -/
 
 private def intSort : SSort := .app (.symb "Int") #[]

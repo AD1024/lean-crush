@@ -372,7 +372,7 @@ theorem enum_pigeonhole (x y z t : Color3) :
 -- projection form equals the original.
 theorem prod_eta (x : Int × Int) : x = (Prod.fst x, Prod.snd x) := by crush
 
-/-! ## Primitive projections and eta-reduced `Exists` (review round 3, C8) -/
+/-! ## Primitive projections and eta-reduced `Exists` -/
 
 namespace PrimitiveProjections
 
@@ -488,7 +488,7 @@ theorem exists_eta_needs_witness (p : Int → Prop) : Exists p := by crush
 end PrimitiveProjections
 
 
-/-! ## Nested lets stay linear (review round 3, P2)
+/-! ## Nested lets stay linear
 
 A data-valued `let` used more than once is emitted as an SMT `let`, and normalization
 no longer zeta-reduces, so a chain of 32 doubling lets translates in linear size

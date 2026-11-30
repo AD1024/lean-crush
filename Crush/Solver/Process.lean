@@ -32,7 +32,8 @@ references to facts outside it. -/
 inductive Result where
   /-- `diagnostics` carries commands the solver refused; see `rejectionDiagnostics`. -/
   | sat     (model : String) (diagnostics : String)
-  | unsat   (core : Option SMT.Sexp) (proof : Array SMT.Sexp)
+  /-- `complete` is false when the deadline cut off the core and proof. -/
+  | unsat   (core : Option SMT.Sexp) (proof : Array SMT.Sexp) (complete : Bool)
   | unknown (reason : String)
   deriving Inhabited
 
@@ -47,8 +48,9 @@ structure SolverRequest where
 /-- Static description of how to launch a backend. -/
 structure BackendSpec where
   exe   : String
-  /-- Build argv given the solver's time limit in milliseconds and the request. -/
-  args  : Nat → SolverRequest → Array String
+  /-- Build argv given the solver's time limit in milliseconds (`none`: no limit) and the
+  request. -/
+  args  : Option Nat → SolverRequest → Array String
   /-- Backend-specific massaging of the resolved `set-logic` string. -/
   logic : String → String
   /-- Whether `:produce-unsat-cores` and `(get-unsat-core)` are supported. Core-directed
@@ -62,7 +64,8 @@ def backendSpec (b : Backend) : Option BackendSpec :=
   | .z3 => some {
       exe := "z3"
       -- `-T` takes whole seconds; the wall-clock guard enforces the exact deadline.
-      args := fun ms _ => #["-in", "-smt2", s!"-T:{max 1 ((ms + 999) / 1000)}"]
+      args := fun limit _ =>
+        #["-in", "-smt2"] ++ limit.toArray.map fun ms => s!"-T:{max 1 ((ms + 999) / 1000)}"
       logic := id
       -- z3's proofs are never replayed (replay reads cvc5's Alethe format only).
       proofs := false }
@@ -71,8 +74,9 @@ def backendSpec (b : Backend) : Option BackendSpec :=
       -- Each process issues one `check-sat`, so `--incremental` is not needed. Alethe
       -- certificates with expanded rewrite steps improve checked replay coverage; replay
       -- must independently prove any remaining holes.
-      args := fun ms request =>
-        #[s!"--tlimit={ms}", "--produce-models", "--enum-inst"]
+      args := fun limit request =>
+        limit.toArray.map (fun ms => s!"--tlimit={max 1 ms}")
+          ++ #["--produce-models", "--enum-inst"]
           ++ (if request.cores then #["--produce-unsat-cores"] else #[])
           ++ (if request.proofs then
                 #["--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite"]
@@ -80,7 +84,9 @@ def backendSpec (b : Backend) : Option BackendSpec :=
       logic := id }
   | .bitwuzla => some {
       exe := "bitwuzla"
-      args := fun ms _ => #["--produce-models", "--time-limit", toString ms]
+      args := fun limit _ =>
+        #["--produce-models"]
+          ++ (limit.map fun ms => #["--time-limit", toString (max 1 ms)]).getD #[]
       -- bitwuzla implements the bit-vector/array/UF fragment and rejects `ALL`.
       logic := fun _ => "QF_AUFBV"
       unsatCores := false
@@ -182,8 +188,9 @@ def unsatFollowUp (request : SolverRequest) : Array SMT.Command :=
   (if request.cores then #[SMT.Command.getUnsatCore] else #[])
     ++ (if request.proofs then #[SMT.Command.getProof] else #[])
 
-/-- The argv for a backend, a solver time limit in milliseconds, and a request. -/
-def backendArgs (cfg : Config) (limitMs : Nat) (request : SolverRequest) :
+/-- The argv for a backend, a solver time limit in milliseconds (`none`: no limit), and a
+request. -/
+def backendArgs (cfg : Config) (limitMs : Option Nat) (request : SolverRequest) :
     Option (Array String) :=
   (backendSpec cfg.backend).map fun spec => spec.args limitMs request ++ cfg.additionalArgs
 
@@ -192,21 +199,24 @@ still print its verdict. -/
 def killGraceMs : Nat := 2000
 
 /-- A wall-clock budget shared by the solver queries of one `crush` call:
-`crush.timeout` is a per-call limit. The first query gets `crush.timeout` as its own
-limit; every query is killed at one deadline, `killGraceMs` after that limit, and a
-later query gets only the time left before it. -/
+`crush.timeout` is a per-call limit, and 0 means none. Each query gets what is left of
+it as the solver's own limit, and every query is killed at one deadline, `killGraceMs`
+after the limit. -/
 structure QueryBudget where
-  /-- When every query of the call is killed (`IO.monoMsNow` milliseconds). -/
-  deadline : Nat
+  /-- When every query of the call is killed (`IO.monoMsNow` milliseconds); `none` when
+  the call has no limit. -/
+  deadline : Option Nat
   deriving Inhabited
 
 /-- Start the budget for a call now. -/
 def QueryBudget.start (cfg : Config) : BaseIO QueryBudget := do
-  return { deadline := (← IO.monoMsNow) + cfg.timeout * 1000 + killGraceMs }
+  if cfg.timeout == 0 then return { deadline := none }
+  return { deadline := some ((← IO.monoMsNow) + cfg.timeout * 1000 + killGraceMs) }
 
-/-- Milliseconds left before the deadline. -/
-def QueryBudget.remainingMs (budget : QueryBudget) : BaseIO Nat := do
-  return budget.deadline - (← IO.monoMsNow)
+/-- Milliseconds left of `crush.timeout`, before the kill grace; `none` without a limit. -/
+def QueryBudget.solverMsLeft (budget : QueryBudget) : BaseIO (Option Nat) := do
+  let now ← IO.monoMsNow
+  return budget.deadline.map fun deadline => deadline - killGraceMs - now
 
 /-- Split a parsed solver response according to the backend's enabled follow-ups.
 Leading atoms (a status token some solvers repeat) are skipped, matching the
@@ -224,7 +234,8 @@ def splitCoreAndProof (hasCore hasProof : Bool) (response : Array SMT.Sexp) :
 abbrev SolverProc := IO.Process.Child ⟨.piped, .piped, .piped⟩
 
 /-- Spawn the solver process for the configured backend. -/
-def spawn (cfg : Config) (limitMs : Nat) (request : SolverRequest) : MetaM SolverProc := do
+def spawn (cfg : Config) (limitMs : Option Nat) (request : SolverRequest) :
+    MetaM SolverProc := do
   let some spec := backendSpec cfg.backend
     | throwError "crush: backend `{cfg.backend}` does not spawn a solver process"
   unless ← backendAvailable cfg.backend do
@@ -275,12 +286,13 @@ private def awaitBy {α : Type} (task : Task (Except IO.Error α))
 /-- Run a full query with our own wall-clock guard.
 
 `script` is the declaration/assertion prefix; we append the check-sat and
-result-extraction commands ourselves. The solver's own limit is `limitMs`
-(`crush.timeout` by default), and the child is killed at the deadline of `budget` (a
-fresh call budget by default), which also covers the follow-up output. On timeout
-before a verdict we return `.unknown "timeout"`. A timeout while reading the follow-up
-output keeps the verdict: `unsat` then carries no core or proof. Without `getModel`, `sat`
-returns at once with no model. The child is always killed before returning. -/
+result-extraction commands ourselves. The solver's own limit is what is left of
+`crush.timeout` in `budget` (a fresh call budget by default), at most `limitMs?`, and the
+child is killed at the budget's deadline, which also covers the follow-up output. On
+timeout before a verdict we return `.unknown "timeout"`. A timeout while reading the
+follow-up output keeps the verdict: `unsat` then carries no core or proof and is marked
+incomplete. Without `getModel`, `sat` returns at once with no model. The child is always
+killed before returning. -/
 def runQuery (cfg : Config) (script : Array SMT.Command)
     (budget? : Option QueryBudget := none) (limitMs? : Option Nat := none)
     (getModel := true) : MetaM Result := do
@@ -288,16 +300,20 @@ def runQuery (cfg : Config) (script : Array SMT.Command)
     | throwError "crush: backend `{cfg.backend}` does not spawn a solver process"
   let request ← SolverRequest.current cfg
   let budget ← budget?.getDM (QueryBudget.start cfg)
-  let limitMs := max 1 (limitMs?.getD (cfg.timeout * 1000))
-  let p ← spawn cfg limitMs request
-  let deadline := budget.deadline
+  let limit := (← budget.solverMsLeft).map fun left => limitMs?.elim left (min left)
+  let p ← spawn cfg limit request
+  let deadline? := budget.deadline
   -- Sleeps in slices and stops once cancelled (`finally`): a task thread has a 1 GB stack,
   -- and each solver launch forks this process with every live thread.
   let timerTask ← IO.asTask (prio := .dedicated) do
     repeat
+      if ← IO.checkCanceled then break
       let now ← IO.monoMsNow
-      if now ≥ deadline || (← IO.checkCanceled) then break
-      IO.sleep (min 50 (deadline - now)).toUInt32
+      match deadline? with
+      | some deadline =>
+        if now ≥ deadline then break
+        IO.sleep (min 50 (deadline - now)).toUInt32
+      | none => IO.sleep 50
   -- Drained for the child's whole lifetime; see the module comment.
   let errTask ← IO.asTask (prio := .dedicated) p.stderr.readToEnd
   try
@@ -319,10 +335,10 @@ def runQuery (cfg : Config) (script : Array SMT.Command)
         let some rest ← drainResponse p (unsatFollowUp request) timerTask
           | trace[crush.result] "timed out reading the core and proof after `unsat`; \
               keeping the verdict without them"
-            return .unsat none #[]
+            return .unsat none #[] false
         let (core, proof) :=
           splitCoreAndProof request.cores request.proofs (SMT.parseSexpPrefix rest)
-        return .unsat core proof
+        return .unsat core proof true
       | "sat" =>
         if wrote.isNone then return .unknown "writing the solver script failed or timed out"
         unless getModel do return .sat "" (rejectionDiagnostics noise)

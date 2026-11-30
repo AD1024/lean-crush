@@ -48,7 +48,7 @@ run_meta do
     unless facts.size == 1 && facts[0]!.negated do
       throwError "collector asserted an unsupported equality between types"
 
-/-! ## Checked proofs over let-bound locals (review round 3, N1/W1)
+/-! ## Checked proofs over let-bound locals
 
 A dependent let-bound local becomes a `let` binder of the closed implication that
 reconstruction proves, not a `∀` binder, so the checked proof must be applied only to

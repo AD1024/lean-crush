@@ -67,11 +67,14 @@ example (p : Prop) (h : p) : p := by
 {optionDocs crush.timeout}
 
 The timeout is a per-call limit.
-The first solver query gets it as the solver's own limit, and every query of the
-call is killed two seconds after it.
-A quantified fallback after a ground-first query gets only the time left before
-that deadline, and is skipped when less than a second remains.
-One `crush` call therefore spends at most the timeout plus two seconds in solvers.
+Each solver query gets what is left of it as the solver's own limit, and every
+query of the call is killed two seconds after it.
+A ground-instance query that runs first gets at most half of the timeout, rounded
+down to whole seconds but at least one, so the quantified fallback after it keeps
+the rest. The fallback is skipped when less than a second of the timeout remains.
+One `crush` call spends at most the timeout plus two seconds in solvers.
+A timeout of 0 means no limit: no backend gets a time-limit flag, and no query is
+killed.
 
 {optionDocs crush.save}
 

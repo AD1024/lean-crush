@@ -6,8 +6,8 @@ import Crush
 A structure whose field sort cannot be translated (a dependent type such as `Fin 5`
 or a quotient by a relation) is declared under rollback: the declaration is undone
 and the type becomes an opaque sort everywhere in the query, guarded unless it is
-known to be inhabited (review round 3, C5). A structure whose field type mentions an
-earlier field has no single SMT selector sort and is opaque by a static rule (N2).
+known to be inhabited. A structure whose field type mentions an earlier field has no
+single SMT selector sort and is opaque by a static rule.
 The fallback is local: a structure with such a field type stays a datatype.
 -/
 

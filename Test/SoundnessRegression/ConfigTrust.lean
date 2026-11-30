@@ -61,7 +61,7 @@ run_meta do
 
 end SoundnessConfigTrust
 
-/-! ## `crush.reconstruct "alethe"` is checked only where it is used (review round 3, C6)
+/-! ## `crush.reconstruct "alethe"` is checked only where it is used
 
 Under trust the reconstruct mode is never consulted, and backend `none` runs no
 solver; a reconstructing policy still needs cvc5. -/

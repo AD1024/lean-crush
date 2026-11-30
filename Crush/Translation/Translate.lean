@@ -1559,10 +1559,14 @@ mutual
       throwError (MessageData.tagged sortRefusalTag
         m!"crush: a total map from{indentExpr key}\nto{indentExpr value}\nis part of the \
           definition of its own component type.")
-    let guard (ty : Expr) (t : SMT.Term) : TranslateM (Option SMT.Term) := do
-      if ← isEmptyType ty then return some (.lit (.bool false))
-      wfCondition ty t
-    declareTotalMapGuard keySort valueSort (guard key) (guard value)
+    declareTotalMapGuard keySort valueSort (totalMapComponentGuard key)
+      (totalMapComponentGuard value)
+
+  /-- The condition that an SMT key or value of a total map stands for a Lean one. -/
+  partial def totalMapComponentGuard (ty : Expr) (t : SMT.Term) :
+      TranslateM (Option SMT.Term) := do
+    if ← isEmptyType ty then return some (.lit (.bool false))
+    wfCondition ty t
 
   /-- The owner of a datatype field or array element of type `ty`; `none` for a proof. -/
   partial def componentOwner (ty : Expr) : TranslateM (Option EncodingOwner) := do
@@ -2804,7 +2808,7 @@ def totalMapEncoding? (ty lookup : Expr) : TranslateM (Option TotalMapView) := d
   let enc ← declareTotalMap key value
   return some {
     keySort := enc.keySort, valueSort := enc.valueSort
-    keyGuard := fun t => wfCondition key t
+    keyGuard := totalMapComponentGuard key
     pad? := enc.pad?.map .const }
 
 end Crush

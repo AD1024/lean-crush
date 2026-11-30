@@ -324,7 +324,7 @@ theorem checkedLowering (x : Int) : bumpDo x = x + 6 := by crush
 
 end LoweringSyntaxTest
 
-/-! ## Extensions may emit n-ary SMT-LIB operators (review round 3, C7) -/
+/-! ## Extensions may emit n-ary SMT-LIB operators -/
 
 namespace NaryLowering
 

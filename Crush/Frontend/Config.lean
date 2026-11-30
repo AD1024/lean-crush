@@ -121,10 +121,11 @@ register_option crush.backend : Backend := {
 
 register_option crush.timeout : Nat := {
   defValue := 10
-  descr := "Per-call solver wall-clock limit in seconds. The first query gets it as \
-            the solver's own limit; every query of the call, including a quantified \
-            fallback, is killed 2 s after it, and the fallback gets only the time \
-            left (it is skipped below one second)."
+  descr := "Per-call solver wall-clock limit in seconds; 0 means no limit. Each query \
+            gets what is left of it as the solver's own limit, and every query of the \
+            call is killed 2 s after it. A ground-instance query that runs first gets \
+            at most half of it, in whole seconds; the quantified fallback after it is \
+            skipped when less than one second is left."
 }
 
 register_option crush.trust : TrustMode := {

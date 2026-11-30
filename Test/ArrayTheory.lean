@@ -51,6 +51,19 @@ open Lean in
 def amapEncoded (k v : Expr) : TranslateM Bool :=
   return (← totalMapEncoding? (mkApp2 (mkConst ``AMap) k v) (amapLookup k v)).isSome
 
+-- The view's key guard matches the map's validity predicate: no SMT key stands for a
+-- key of an empty type.
+open Lean in
+run_meta do
+  let key := mkConst ``Empty
+  let (guard, _) ← TranslateM.run {} do
+    let some view ← totalMapEncoding? (mkApp2 (mkConst ``AMap) key (mkConst ``Int))
+        (amapLookup key (mkConst ``Int))
+      | throwError "`AMap Empty Int` has no total-map view"
+    view.keyGuard (.const "k")
+  unless guard matches some (.lit (.bool false)) do
+    throwError "the key guard of `AMap Empty Int` is not `false`"
+
 @[crush_translate]
 def amapGet : TranslationHandler := fun ctx => do
   let .const ``AMap.get _ := ctx.fn | return none

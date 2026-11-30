@@ -757,9 +757,11 @@ structure ReplayRuleResult where
   proof : Expr
   source : String
 
-/-- Run exact-rule handlers followed by wildcard handlers. -/
+/-- Run exact-rule handlers followed by wildcard handlers. A handler that throws declines,
+and `onError` receives its error. -/
 def runReplayRuleHandlersDetailed (registry : ReplayRuleRegistry)
-    (ctx : ReplayRuleContext) : TacticM (Option ReplayRuleResult) := do
+    (ctx : ReplayRuleContext) (onError : MessageData → TacticM Unit := fun _ => pure ()) :
+    TacticM (Option ReplayRuleResult) := do
   let handlers := registry.getD ctx.rule #[] ++ registry.getD "" #[]
   for entry in handlers do
     let saved ← saveState
@@ -802,7 +804,9 @@ def runReplayRuleHandlersDetailed (registry : ReplayRuleRegistry)
         match entry.implementation with
         | .declaration declName _ => m!"handler `{declName}`"
         | .pattern _ _ => m!"pattern for `{ctx.rule}`"
-      trace[crush.replay] "replay rule {source} failed:\n{exception.toMessageData}"
+      let message := m!"replay rule {source} failed:\n{exception.toMessageData}"
+      trace[crush.replay] message
+      onError message
   return none
 
 /-- Compatibility wrapper for callers interested only in the reconstructed proof. -/

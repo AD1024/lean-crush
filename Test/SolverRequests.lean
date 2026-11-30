@@ -1,7 +1,7 @@
 import Crush
 
 /-!
-# What each query asks the solver for (review round 3, P1)
+# What each query asks the solver for
 
 A query requests an unsat core only when a reconstructing policy or the
 `trace.crush.result` line reads it, and a proof only for cvc5 Alethe replay. The
@@ -58,11 +58,11 @@ private def expect (label : String) (actual expected : SolverRequest) : IO Unit 
 
 -- The argv follows the request; cvc5 no longer runs in incremental mode.
 #eval show IO Unit from do
-  let args (backend : Backend) (req : SolverRequest) (ms := 5000) :=
+  let args (backend : Backend) (req : SolverRequest) (ms : Option Nat := some 5000) :=
     (backendArgs { backend } ms req).getD #[]
   unless args .z3 {} == #["-in", "-smt2", "-T:5"] do
     throw <| IO.userError s!"z3 argv: {args .z3 {}}"
-  unless args .z3 { cores := true } (ms := 1500) == #["-in", "-smt2", "-T:2"] do
+  unless args .z3 { cores := true } (ms := some 1500) == #["-in", "-smt2", "-T:2"] do
     throw <| IO.userError "z3 argv does not round the limit up to whole seconds"
   unless args .cvc5 {} == #["--tlimit=5000", "--produce-models", "--enum-inst"] do
     throw <| IO.userError s!"cvc5 verdict-only argv: {args .cvc5 {}}"
@@ -75,13 +75,44 @@ private def expect (label : String) (actual expected : SolverRequest) : IO Unit 
     throw <| IO.userError "cvc5 proof argv drifted"
   unless args .bitwuzla {} == #["--produce-models", "--time-limit", "5000"] do
     throw <| IO.userError s!"bitwuzla argv: {args .bitwuzla {}}"
-  unless (backendArgs { backend := .none } 5000 {}).isNone do
+  unless (backendArgs { backend := .none } (some 5000) {}).isNone do
     throw <| IO.userError "backend none produced an argv"
+  -- `crush.timeout 0`: no backend gets a time limit.
+  unless args .z3 {} (ms := none) == #["-in", "-smt2"] do
+    throw <| IO.userError s!"z3 unlimited argv: {args .z3 {} (ms := none)}"
+  unless args .cvc5 {} (ms := none) == #["--produce-models", "--enum-inst"] do
+    throw <| IO.userError s!"cvc5 unlimited argv: {args .cvc5 {} (ms := none)}"
+  unless args .bitwuzla {} (ms := none) == #["--produce-models"] do
+    throw <| IO.userError s!"bitwuzla unlimited argv: {args .bitwuzla {} (ms := none)}"
+  -- No time left is still a limit, not cvc5's `--tlimit=0` (none).
+  unless args .cvc5 {} (ms := some 0) == #["--tlimit=1", "--produce-models", "--enum-inst"] do
+    throw <| IO.userError s!"cvc5 argv with no time left: {args .cvc5 {} (ms := some 0)}"
   for (backend, req) in [(Backend.z3, ({} : SolverRequest)), (.cvc5, { cores := true, proofs := true })] do
     if (args backend req).contains "--incremental" then
       throw <| IO.userError s!"{backend} still requests incremental mode"
 
 -- A saved script carries the request's prologue.
+-- Each query gets what is left of `crush.timeout`, excluding the kill grace; 0 has no
+-- limit and no deadline.
+#eval show IO Unit from do
+  let unlimited ← QueryBudget.start { timeout := 0 }
+  unless unlimited.deadline.isNone && (← unlimited.solverMsLeft).isNone do
+    throw <| IO.userError "`crush.timeout 0` set a deadline"
+  let some left ← (← QueryBudget.start { timeout := 5 }).solverMsLeft
+    | throw <| IO.userError "`crush.timeout 5` set no limit"
+  unless 4000 < left && left ≤ 5000 do
+    throw <| IO.userError s!"`crush.timeout 5` left {left} ms for the solver"
+
+set_option crush.timeout 0 in
+example (a b : Int) (h : a < b) : a + 1 ≤ b := by
+  crush
+
+set_option crush.timeout 0 in
+set_option crush.backend "cvc5" in
+set_option crush.trust "reconstruct" in
+example (a b : Int) (h : a < b) : a + 1 ≤ b := by
+  crush
+
 set_option crush.save ".lake/crush-solver-requests-test.smt2" in
 set_option crush.backend "cvc5" in
 set_option crush.trust "reconstruct" in

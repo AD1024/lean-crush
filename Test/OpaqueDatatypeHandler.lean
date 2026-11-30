@@ -5,8 +5,8 @@ import Crush
 
 Whether a structure is a datatype is decided by translating its field sorts, so a
 `@[crush_translate_sort]` handler for an otherwise untranslatable field type turns
-the structure into a datatype (review round 3, C5). The handler is global, so this
-test lives in its own module.
+the structure into a datatype. The handler is global, so this test lives in its own
+module.
 -/
 
 open Lean Crush SMT

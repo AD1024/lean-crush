@@ -106,7 +106,7 @@ register_crush_replay rule <<
     by exact True.intro
 >>
 
-/-!
+/--
 error: failed to synthesize
 -/
 #guard_msgs(error, substring := true) in
@@ -116,7 +116,7 @@ register_crush_replay rule <<
     by exact True.intro
 >>
 
-/-!
+/--
 error: all replay pattern alternatives must bind the same names
 -/
 #guard_msgs(error, substring := true) in
@@ -290,14 +290,14 @@ example : True := by
 
 -- A throwing condition or a rejected proof makes its handler decline; it does not
 -- abort replay.
-/-!
+/--
 error: test replay rule `test_replay_condition_error` declined
 -/
 #guard_msgs(error, substring := true) in
 example : True := by
   run_test_replay "test_replay_condition_error" "unused"
 
-/-!
+/--
 error: test replay rule `test_replay_kernel_rejection` declined
 -/
 #guard_msgs(error, substring := true) in
@@ -307,6 +307,32 @@ example : False := by
 -- A throwing handler is followed by a lower-priority handler that replays the step.
 example : True := by
   run_test_replay "test_replay_throw_then_work" "unused"
+
+-- A handler's error is reported to the caller, so replay can show it in its failure.
+elab "report_test_replay_errors " rule:str : tactic => do
+  let goal ← getMainGoal
+  let some rule := rule.raw.isStrLit?
+    | throwErrorAt rule "expected a rule string"
+  goal.withContext do
+    let target ← instantiateMVars (← goal.getType)
+    let errors ← IO.mkRef (#[] : Array MessageData)
+    let result ← runReplayRuleHandlersDetailed (← getReplayRuleHandlers) {
+        stepId := "test", rule, target, targetLiterals := #[target], premises := #[]
+        args := #[.atom "unused"], decodeTerm := fun _ => return none
+        decodeSort := fun _ => return none, toProp := pure }
+      (onError := fun message => errors.modify (·.push message))
+    if result.isSome then throwError "test replay rule `{rule}` did not decline"
+    for message in ← errors.get do logInfo message
+
+/--
+info: replay rule pattern for `test_replay_condition_error` failed:
+replay condition `failingReplayCondition` failed:
+condition exploded
+-/
+#guard_msgs in
+example (h : True) : True := by
+  report_test_replay_errors "test_replay_condition_error"
+  exact h
 
 section Replay
 

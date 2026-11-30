@@ -1491,6 +1491,7 @@ where
       premiseProofs := premiseProofs.push pf
     let actualProofs := premiseProofs.map (·.proof)
     let dispatchStarted ← telemetry.mark
+    let handlerError ← IO.mkRef (none : Option MessageData)
     -- Prove the step over local premises, then apply it to their proofs: no premise proof
     -- then sits under a binder, where abstraction would copy it at every depth, and an
     -- auxiliary theorem checks only this step.
@@ -1591,6 +1592,7 @@ where
       | some proof => pure (some proof)
       | none =>
         let result? ← runReplayRuleHandlersDetailed replayRules replayContext
+          (onError := fun message => handlerError.modify (·.orElse fun _ => some message))
         pure (result?.map fun result => { proof := result.proof, method := result.source })
       let proof? ← match proof? with
       | some proof => pure (some proof)
@@ -1627,12 +1629,17 @@ where
         trace[crush.result] "alethe replay: declined (rule `{rule}` at {id} not \
                              replayed; args: {args}; target: {target}; \
                              premises: {premiseTypes})"
-        rememberFailure failureRef {
-          kind := .ruleGap
-          stepId := some id
-          rule := some rule
-          term := some (clauseSexp clause)
-          detail := "Lean could not prove this concrete inference from its replayed premises" }
+        let detail := "Lean could not prove this concrete inference from its replayed premises"
+        -- A broken registered handler is reported, not only traced.
+        let failure : ReplayFailure ← match ← handlerError.get with
+          | some message => pure {
+              kind := .replayException, stepId := some id, rule := some rule
+              term := some (clauseSexp clause)
+              detail := s!"{detail}; {← message.toString}" }
+          | none => pure {
+              kind := .ruleGap, stepId := some id, rule := some rule
+              term := some (clauseSexp clause), detail }
+        rememberFailure failureRef failure
         return none
     telemetry.recordPhase id rule s!"dispatch:{replayed.method}" dispatchStarted
     let pf := replayed.proof

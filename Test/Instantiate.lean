@@ -434,7 +434,7 @@ theorem instances_do_not_strengthen (x : Int) :
 
 end GroundInstantiation
 
-/-! ## A failing simp set keeps the unsimplified instance (review round 3, C3)
+/-! ## A failing simp set keeps the unsimplified instance
 
 Ground instantiation simplifies each new instance with the default simp set. A
 looping simp set must not abort `crush`: the instance is kept as generated. -/
