@@ -271,19 +271,42 @@ private def boolXorOperands? (literal : Expr) : Option (Expr × Expr) := do
   let args := xor.getAppArgs
   return (args[0]!, args[1]!)
 
-private def proveBoolClause? (theoremName : Name) (target : Expr)
+private theorem propXorPos1 (left right : Prop) : ¬¬(left ↔ right) ∨ left ∨ right := by
+  grind
+
+private theorem propXorPos2 (left right : Prop) : ¬¬(left ↔ right) ∨ ¬left ∨ ¬right := by
+  grind
+
+private theorem propXorNeg1 (left right : Prop) : ¬(left ↔ right) ∨ left ∨ ¬right := by
+  grind
+
+private theorem propXorNeg2 (left right : Prop) : ¬(left ↔ right) ∨ ¬left ∨ right := by
+  grind
+
+/-- The operands of a decoded `Prop` xor `¬(P ↔ Q)` (`xor_neg*`) or its negation
+`¬¬(P ↔ Q)` (`xor_pos*`). -/
+private def propXorOperands? (literal : Expr) : Option (Expr × Expr) := do
+  let some inner := literal.consumeMData.not? | none
+  let inner := inner.consumeMData
+  inner.iff? <|> inner.not?.bind (·.consumeMData.iff?)
+
+/-- An xor tautology clause, at `Bool` level (`theorems.1`) or `Prop` level (`theorems.2`). -/
+private def proveXorClause? (theorems : Name × Name) (target : Expr)
     (literals : Array Expr) : MetaM (Option Expr) := do
-  let some (left, right) := literals.findSome? boolXorOperands? | return none
-  let proof := mkApp2 (mkConst theoremName) left right
-  if (← inferType proof).consumeMData == target.consumeMData then
-    return some proof
+  let candidates :=
+    (literals.filterMap boolXorOperands?).map (theorems.1, ·) ++
+      (literals.filterMap propXorOperands?).map (theorems.2, ·)
+  for (theoremName, left, right) in candidates do
+    let proof := mkApp2 (mkConst theoremName) left right
+    if (← inferType proof).consumeMData == target.consumeMData then
+      return some proof
   return none
 
-private def boolXorTheorem? : String → Option Name
-  | "xor_pos1" => some ``boolXorPos1
-  | "xor_pos2" => some ``boolXorPos2
-  | "xor_neg1" => some ``boolXorNeg1
-  | "xor_neg2" => some ``boolXorNeg2
+private def xorTheorems? : String → Option (Name × Name)
+  | "xor_pos1" => some (``boolXorPos1, ``propXorPos1)
+  | "xor_pos2" => some (``boolXorPos2, ``propXorPos2)
+  | "xor_neg1" => some (``boolXorNeg1, ``propXorNeg1)
+  | "xor_neg2" => some (``boolXorNeg2, ``propXorNeg2)
   | _ => none
 
 private structure StepProof where
@@ -301,8 +324,7 @@ private def proveStepCore (target : Expr) (premises : Array Expr) (rule : String
     TacticM (Option StepProof) := do
   let hypTypes ← premises.mapM fun p => do instantiateMVars (← inferType p)
   let impl := hypTypes.foldr (fun ty acc => mkForall `h .default ty acc) target
-  let stepParams ← collectProofParams #[impl]
-  let closedImpl ← instantiateMVars (← mkForallFVars stepParams impl)
+  let closedImpl ← closeTarget impl
   let hint ← ReplayRules.protocolHint? rule
   let hinted := match hint with | some tactic => #[tactic] | none => #[]
   let fallbacks ← stepTactics
@@ -311,15 +333,15 @@ private def proveStepCore (target : Expr) (premises : Array Expr) (rule : String
     let tactic := candidate.tactic
     let saved ← saveState
     let result ← tryCatchRuntimeEx (do
-      let mv ← withLCtx {} {} do mkFreshExprMVar closedImpl
+      let mv ← withLCtx {} {} do mkFreshExprMVar closedImpl.type
       let gs ← Tactic.run mv.mvarId! <|
         Tactic.withSuppressedMessages <|
           Tactic.withoutRecover (evalTactic
             (← `(tactic| (intros; $tactic))))
       if gs.isEmpty then
         let assigned ← instantiateMVars mv
-        let proof := mkAppN (mkAppN assigned stepParams) premises
-        let proof ← validateProofCandidate target proof
+        let proof := mkAppN (mkAppN assigned closedImpl.args) premises
+        let proof ← validateProofCandidate target proof (validated := premises)
         return some { proof, method := candidate.label }
       restoreState saved
       return none
@@ -336,6 +358,36 @@ private def proveStep (target : Expr) (premises : Array Expr) (rule : String)
 
 private abbrev ClauseProof := Crush.ReplayClause
 
+/-- `symm`: `b = a` from `a = b`, `b ↔ a` from `a ↔ b`, and the negated forms. -/
+private def proveSymmStep? (target : Expr) (premise : ClauseProof) : MetaM (Option Expr) := do
+  let target ← whnfR target
+  let premiseType ← whnfR premise.clause
+  try
+    if target.isAppOfArity ``Not 1 && premiseType.isAppOfArity ``Not 1 then
+      let inner := premiseType.appArg!
+      let flipped ← withLocalDeclD `h target.appArg! fun h => do
+        let back ←
+          if inner.isAppOfArity ``Iff 2 then mkAppM ``Iff.symm #[h] else mkEqSymm h
+        mkLambdaFVars #[h] (mkApp premise.proof back)
+      return some flipped
+    if premiseType.isAppOfArity ``Iff 2 then
+      return some (← mkAppM ``Iff.symm #[premise.proof])
+    if premiseType.isAppOfArity ``Eq 3 then
+      return some (← mkEqSymm premise.proof)
+    return none
+  catch _ => return none
+
+/-- Fuel for recursion that follows a certificate term's nesting: nested `:named`
+expansions and congruence synthesis. Each level is a level of recursion, so
+`maxRecDepth` is the effective bound (cycles are rejected separately). A `w`-bit adder's
+carry chain nests about `w` deep. -/
+private def nestingFuel : CoreM Nat := return (← read).maxRecDepth
+
+/-- `validateProofCandidate`, declining instead of throwing. -/
+private def validatedOrNone (target proof : Expr) : MetaM (Option Expr) := do
+  try return some (← validateProofCandidate target proof) catch _ => return none
+
+
 private def unitClauseProof (proof : Expr) : MetaM ClauseProof := do
   let clause ← instantiateMVars (← inferType proof)
   return { proof, clause, literals := #[clause] }
@@ -350,7 +402,7 @@ private def proveRegisteredStep (ctx : TermCtx) (rules : ReplayRuleRegistry)
     targetLiterals
     premises := ← premises.mapM fun proof => unitClauseProof proof
     args := #[]
-    decodeTerm := toExpr? ctx 64
+    decodeTerm := toExpr? ctx (← nestingFuel)
     decodeSort := sortToType? ctx
     toProp := replayToProp
   }
@@ -434,6 +486,9 @@ private def contradictionProof? (left leftProof right rightProof : Expr) :
   return none
 
 private def containsLiteral (literals : Array Expr) (literal : Expr) : MetaM Bool := do
+  -- A syntactic match is the common case; `sameLiteral` may reduce with `whnf`.
+  let literal' := literal.consumeMData
+  if literals.any (·.consumeMData == literal') then return true
   for existing in literals do
     if ← sameLiteral existing literal then return true
   return false
@@ -458,23 +513,91 @@ private def clauseSubset (left right : Array Expr) : MetaM Bool := do
     unless ← containsLiteral right literal do return false
   return true
 
+/-- Proofs of `¬lᵢ` for the literals, from index `start`, of a refuted right-associated
+clause. -/
+private partial def refuteLiterals (clause : Expr) (literals : Array Expr) (refutation : Expr)
+    (acc : Std.HashMap Expr Expr) (start : Nat := 0) : Std.HashMap Expr Expr :=
+  if literals.size ≤ start + 1 then
+    match literals[start]? with
+    | some literal => acc.insert literal.consumeMData refutation
+    | none => acc
+  else
+    let clause := clause.consumeMData
+    if !clause.isAppOfArity ``Or 2 then acc else
+    let left := clause.getArg! 0
+    let right := clause.getArg! 1
+    let side (inj : Name) (lit : Expr) : Expr :=
+      .lam `h lit (mkApp refutation (mkApp3 (mkConst inj) left right (.bvar 0))) .default
+    refuteLiterals right literals (side ``Or.inr right)
+      (acc.insert literals[start]!.consumeMData (side ``Or.inl left)) (start + 1)
+
+/-- Eliminate a proof of a right-associated clause into `motive`, with the case of each
+literal given by `branch literal h`, where `h` is the loose `.bvar 0` (or `proof` itself
+for a one-literal clause). Built directly, with no abstraction: every argument is closed.
+`clause` holds the literals from index `start`. -/
+private partial def elimClauseDirect (clause : Expr) (literals : Array Expr)
+    (proof motive : Expr) (branch : Expr → Expr → Option Expr) (start : Nat := 0) :
+    Option Expr := do
+  if literals.size ≤ start then
+    guard (clause.consumeMData.isConstOf ``False)
+    return mkApp2 (mkConst ``False.elim [Level.zero]) motive proof
+  if literals.size == start + 1 then return ← branch literals[start]! proof
+  let clause := clause.consumeMData
+  guard (clause.isAppOfArity ``Or 2)
+  let left := clause.getArg! 0
+  let right := clause.getArg! 1
+  let leftCase ← branch literals[start]! (.bvar 0)
+  let rightCase ← elimClauseDirect right literals (.bvar 0) motive branch (start + 1)
+  return mkApp6 (mkConst ``Or.elim) left right motive proof
+    (.lam `h left leftCase .default) (.lam `h right rightCase .default)
+
+/-- `proof` of the literal at `index` of a right-associated clause with `size` literals,
+injected into the clause. Built directly; `proof` may be a loose `.bvar 0`. -/
+private def injectAt (clause : Expr) (size index : Nat) (proof : Expr) : Option Expr := do
+  let mut levels : Array (Expr × Expr) := #[]
+  let mut current := clause.consumeMData
+  for _ in [:index] do
+    guard (current.isAppOfArity ``Or 2)
+    levels := levels.push (current.getArg! 0, current.getArg! 1)
+    current := (current.getArg! 1).consumeMData
+  let mut result := proof
+  if index + 1 < size then
+    guard (current.isAppOfArity ``Or 2)
+    result := mkApp3 (mkConst ``Or.inl) (current.getArg! 0) (current.getArg! 1) proof
+  for (left, right) in levels.reverse do
+    result := mkApp3 (mkConst ``Or.inr) left right result
+  return result
+
+/-- The index of a literal syntactically equal to `literal`. -/
+private def literalIndex? (literals : Array Expr) (literal : Expr) : Option Nat :=
+  let key := literal.consumeMData
+  literals.findIdx? (·.consumeMData == key)
+
 /-- Inject a proof of one literal into a right-associated clause containing it. -/
 private partial def injectLiteral (target : Expr) (targetLiterals : Array Expr)
     (literal proof : Expr) : MetaM (Option Expr) := do
-  let some first := targetLiterals[0]? | return none
-  if targetLiterals.size == 1 then
-    if ← sameLiteral literal first then return some proof
-    return none
-  let target := target.consumeMData
-  unless target.isAppOfArity ``Or 2 do return none
-  let left := target.getAppArgs[0]!
-  let right := target.getAppArgs[1]!
-  if ← sameLiteral literal first then
-    return some (mkApp3 (mkConst ``Or.inl) left right proof)
-  let some rightProof ←
-      injectLiteral right (targetLiterals.extract 1 targetLiterals.size) literal proof
-    | return none
-  return some (mkApp3 (mkConst ``Or.inr) left right rightProof)
+  if let some index := literalIndex? targetLiterals literal then
+    if let some proof := injectAt target targetLiterals.size index proof then
+      return some proof
+  injectLiteralModuloDefEq target targetLiterals literal proof
+where
+  /-- The first target literal `sameLiteral` accepts. -/
+  injectLiteralModuloDefEq (target : Expr) (targetLiterals : Array Expr)
+      (literal proof : Expr) : MetaM (Option Expr) := do
+    let some first := targetLiterals[0]? | return none
+    if targetLiterals.size == 1 then
+      if ← sameLiteral literal first then return some proof
+      return none
+    let target := target.consumeMData
+    unless target.isAppOfArity ``Or 2 do return none
+    let left := target.getAppArgs[0]!
+    let right := target.getAppArgs[1]!
+    if ← sameLiteral literal first then
+      return some (mkApp3 (mkConst ``Or.inl) left right proof)
+    let some rightProof ← injectLiteralModuloDefEq right
+        (targetLiterals.extract 1 targetLiterals.size) literal proof
+      | return none
+    return some (mkApp3 (mkConst ``Or.inr) left right rightProof)
 
 private partial def projectConjunct? (conjunction proof literal : Expr) :
     MetaM (Option Expr) := do
@@ -500,6 +623,18 @@ private partial def injectProposition? (target proposition proof : Expr) :
     return some (mkApp3 (mkConst ``Or.inl) left right leftProof)
   let some rightProof ← injectProposition? right proposition proof | return none
   return some (mkApp3 (mkConst ``Or.inr) left right rightProof)
+
+/-- `not_or`: `¬ lᵢ` from `¬ (l₁ ∨ … ∨ lₙ)`. -/
+private def proveNotOrStep? (target : Expr) (premise : ClauseProof) : MetaM (Option Expr) := do
+  let target ← whnfR target
+  let premiseType ← whnfR premise.clause
+  unless target.isAppOfArity ``Not 1 && premiseType.isAppOfArity ``Not 1 do return none
+  let disjunction := premiseType.appArg!
+  try
+    withLocalDeclD `h target.appArg! fun h => do
+      let some injected ← injectProposition? disjunction target.appArg! h | return none
+      return some (← mkLambdaFVars #[h] (mkApp premise.proof injected))
+  catch _ => return none
 
 private def excludedMiddleClause? (antecedent target : Expr)
     (positive : Expr → MetaM (Option (Expr × Expr))) : MetaM (Option Expr) := do
@@ -609,8 +744,38 @@ private partial def buildConjunctionProof (proposition : Expr)
   unless ← sameLiteral proposition leaf do return none
   return some (proof, index + 1)
 
+/-- `φ` from refutations: `¬φ` refuted gives `φ`; a conjunction holds when its parts do. -/
+private partial def proveFromRefuted? (refuted : Std.HashMap Expr Expr) (e : Expr) :
+    Option Expr :=
+  let e := e.consumeMData
+  match refuted[mkNot e]? with
+  | some neg => some (mkApp2 (mkConst ``Classical.byContradiction) e neg)
+  | none => do
+    guard (e.isAppOfArity ``And 2)
+    let left := e.getArg! 0
+    let right := e.getArg! 1
+    return mkApp4 (mkConst ``And.intro) left right
+      (← proveFromRefuted? refuted left) (← proveFromRefuted? refuted right)
+
+/-- `(φ₁ ∧ … ∧ φₙ) ∨ ¬φ₁ ∨ … ∨ ¬φₙ` directly: assume the clause false; each `¬φᵢ` is
+then refuted, so `φᵢ` holds, and the refuted conjunction gives `False`. -/
+private def proveConjunctionByRefutation? (target : Expr) (literals : Array Expr) :
+    MetaM (Option Expr) :=
+  withLocalDeclD `htarget (mkNot target) fun hTarget => do
+    let refuted := refuteLiterals target literals hTarget {}
+    for conjunction in literals do
+      let conjunction := conjunction.consumeMData
+      unless conjunction.isAppOfArity ``And 2 do continue
+      let some refuteConjunction := refuted[conjunction]? | continue
+      let some proof := proveFromRefuted? refuted conjunction | continue
+      let byContra ← mkLambdaFVars #[hTarget] (mkApp refuteConjunction proof)
+      return some (mkApp2 (mkConst ``Classical.byContradiction) target byContra)
+    return none
+
 private def proveConjunctionTautologyClause? (target : Expr) (literals : Array Expr) :
     MetaM (Option Expr) := do
+  if let some proof ← proveConjunctionByRefutation? target literals then
+    return some proof
   for conjunction in literals do
     let leaves := conjunctionLeaves conjunction
     unless leaves.size > 1 do continue
@@ -742,6 +907,10 @@ private partial def eliminateClause (clause : Expr) (literals : Array Expr)
 /-- Weaken a clause by reordering its literals or adding alternatives. -/
 private def weakenClause (source : Expr) (sourceLiterals : Array Expr) (proof : Expr)
     (target : Expr) (targetLiterals : Array Expr) : MetaM (Option Expr) := do
+  -- Syntactically equal literals need no search.
+  let direct := elimClauseDirect source sourceLiterals proof target fun literal h => do
+    injectAt target targetLiterals.size (← literalIndex? targetLiterals literal) h
+  if direct.isSome then return direct
   eliminateClause source sourceLiterals proof target fun literal literalProof =>
     injectLiteral target targetLiterals literal literalProof
 
@@ -812,6 +981,43 @@ private def weakenClauseProof? (target : Expr) (targetLiterals : Array Expr)
       target targetLiterals | return none
   return some proof
 
+/-- Replay a resolution node by unit propagation, linear in its literals: assume the
+target clause false, then visit the premises from last to first. Each must have at most
+one literal not yet refuted (syntactically); that literal holds, which refutes its
+complement. A premise with none gives `False`. Otherwise this declines. -/
+private partial def proveResolutionByPropagation? (target : Expr) (targetLiterals : Array Expr)
+    (premises : Array ClauseProof) : MetaM (Option Expr) := do
+  -- `refuted` maps a literal to a closed proof of its negation.
+  let rec go (premises : Array ClauseProof) (i : Nat) (refuted : Std.HashMap Expr Expr) :
+      Option Expr := do
+    let premise ← premises[i]?
+    let unknown := premise.literals.filter (!refuted.contains ·.consumeMData)
+    let some u := unknown[0]? |
+      -- Every literal is refuted: the premise is contradictory.
+      elimClauseDirect premise.clause premise.literals premise.proof (mkConst ``False)
+        fun literal h => return mkApp (← refuted[literal.consumeMData]?) h
+    let u := u.consumeMData
+    guard (i != 0 && unknown.all (·.consumeMData == u))
+    let proofU ← elimClauseDirect premise.clause premise.literals premise.proof u
+      fun literal h => do
+        let literal := literal.consumeMData
+        if literal == u then return h
+        return mkApp4 (mkConst ``absurd [Level.zero]) literal u h (← refuted[literal]?)
+    -- `u` holds, so `¬u` is refuted and, for `u = ¬v`, so is `v`.
+    let notU := mkNot u
+    let refuted := refuted.insert notU (.lam `h notU (mkApp (.bvar 0) proofU) .default)
+    let refuted := match u.not? with
+      | some v => refuted.insert v.consumeMData proofU
+      | none => refuted
+    go premises (i - 1) refuted
+  if premises.isEmpty then return none
+  if targetLiterals.isEmpty then return go premises (premises.size - 1) {}
+  withLocalDeclD `htarget (mkNot target) fun hTarget => do
+    let refuted := refuteLiterals target targetLiterals hTarget {}
+    let some falseProof := go premises (premises.size - 1) refuted | return none
+    let byContra ← mkLambdaFVars #[hTarget] falseProof
+    return some (mkApp2 (mkConst ``Classical.byContradiction) target byContra)
+
 /-- Resolve premises in certificate order when cvc5 emits a linear resolution node. -/
 private def proveOrderedResolutionStep? (target : Expr)
     (targetLiterals : Array Expr) (premises : Array ClauseProof) :
@@ -840,10 +1046,13 @@ private def proveResolutionStep (target : Expr) (targetLiterals : Array Expr)
     (premises : Array ClauseProof) :
     TacticM (Option Expr) := do
   let mut pool := premises
+  if let some proof ← proveResolutionByPropagation? target targetLiterals pool then
+    return some proof
+  -- Certificate order next, for every width: it is linear in the premises, while
+  -- greedy pairing searches all pairs and often declines narrow chains to `grind`.
+  if let some proof ← proveOrderedResolutionStep? target targetLiterals pool then
+    return some proof
   if pool.size >= wideResolutionThreshold then
-    if let some proof ←
-        proveOrderedResolutionStep? target targetLiterals pool then
-      return some proof
     return none
   while !pool.isEmpty do
     for entry in pool do
@@ -908,11 +1117,17 @@ private def reverseRelation (relation : RelationProof) : MetaM RelationProof := 
     proof
   }
 
+/-- Whether two equations' carriers agree, such as `BitVec (1 - 0 + 1 + 1)` and
+`BitVec ([a, b].length + 1)`. -/
+private def sameCarrier (left right : Expr) : MetaM Bool := do
+  if ← sameLiteral left right then return true
+  withNewMCtxDepth <| isDefEq left right
+
 private def composeRelations (left right : RelationProof) :
     MetaM (Option RelationProof) := do
   unless left.view.isIff == right.view.isIff do return none
   unless ← sameLiteral left.view.right right.view.left do return none
-  unless left.view.isIff || (← sameLiteral left.view.carrier right.view.carrier) do
+  unless left.view.isIff || (← sameCarrier left.view.carrier right.view.carrier) do
     return none
   let proof ←
     if left.view.isIff then
@@ -947,7 +1162,7 @@ private def sameCongruenceTerm (left right : Expr) : Bool :=
 
 private partial def synthesizeCongruenceEquality
     (left right : Expr) (relations : Array RelationProof)
-    (fuel : Nat := 64) : MetaM (Option Expr) := do
+    (fuel : Nat) : MetaM (Option Expr) := do
   let left := left.consumeMData
   let right := right.consumeMData
   if sameCongruenceTerm left right then
@@ -981,7 +1196,7 @@ private def proveCongruenceStep? (target : Expr)
     let some relation := relationProof? premise | return none
     relations := relations.push (← relationAsEquality relation)
   let some equality ← synthesizeCongruenceEquality
-      targetView.left targetView.right relations
+      targetView.left targetView.right relations (← nestingFuel)
     | return none
   if targetView.isIff then
     return some (mkApp3 (mkConst ``Eq.to_iff)
@@ -1014,7 +1229,7 @@ private def proveTransStep? (target : Expr) (premises : Array ClauseProof) :
     current := composed
   if current.view.isIff != targetView.isIff then return none
   if !targetView.isIff &&
-      !(← sameLiteral current.view.carrier targetView.carrier) then
+      !(← sameCarrier current.view.carrier targetView.carrier) then
     return none
   if (← sameLiteral current.view.left targetView.left) &&
       (← sameLiteral current.view.right targetView.right) then
@@ -1024,18 +1239,98 @@ private def proveTransStep? (target : Expr) (premises : Array ClauseProof) :
     return some (← reverseRelation current).proof
   return none
 
+/-- `subproof`, structurally: prove the clause `target` = `¬A₁ ∨ … ∨ ¬Aₙ ∨ C…` from
+`impl : A₁ → … → Aₙ → D` by cases on each `Aᵢ` (`Classical.em`). A false `Aᵢ` injects
+its literal `¬Aᵢ`; when all hold, `D` (literals `bodyLiterals`) weakens into `target`. -/
+private partial def proveSubproofStructurally? (target : Expr) (targetLiterals : Array Expr)
+    (bodyLiterals : Array Expr) (impl : Expr) (assumptions : Nat) : MetaM (Option Expr) := do
+  if assumptions == 0 then
+    let body ← instantiateMVars (← inferType impl)
+    if let some proof ← weakenClause body bodyLiterals impl target targetLiterals then
+      return some proof
+    return ← injectProposition? target body impl
+  let .forallE _ hypothesis _ _ ← whnfR (← inferType impl) | return none
+  unless ← isProp hypothesis do return none
+  let some holds ← withLocalDeclD `hsub hypothesis fun h => do
+      let some proof ← proveSubproofStructurally? target targetLiterals bodyLiterals
+          (mkApp impl h) (assumptions - 1) | return none
+      return some (← mkLambdaFVars #[h] proof)
+    | return none
+  let negated := mkNot hypothesis
+  let some fails ← withLocalDeclD `hnsub negated fun h => do
+      let some proof ← injectLiteral target targetLiterals negated h | return none
+      return some (← mkLambdaFVars #[h] proof)
+    | return none
+  return some (mkApp6 (mkConst ``Or.elim) hypothesis negated target
+    (mkApp (mkConst ``Classical.em) hypothesis) holds fails)
+
+/-- `bind`, structurally: from `impl : ∀ x₁ … xₙ, A ↔ B`, prove `(Q x̄, A) ↔ (Q x̄, B)`
+for quantifiers `Q` read off `lhs`, by `forall_congr'` and `exists_congr`. -/
+private partial def proveBindStructurally? (lhs impl : Expr) (binders : Nat) :
+    MetaM (Option Expr) := do
+  if binders == 0 then return some impl
+  let lhs ← whnfR lhs
+  if let .forallE name domain body _ := lhs then
+    let some congruence ← withLocalDeclD name domain fun x => do
+        let some inner ← proveBindStructurally? (body.instantiate1 x) (mkApp impl x)
+            (binders - 1) | return none
+        return some (← mkLambdaFVars #[x] inner)
+      | return none
+    return some (← mkAppM ``forall_congr' #[congruence])
+  if lhs.isAppOfArity ``Exists 2 then
+    let domain := lhs.appFn!.appArg!
+    let predicate := lhs.appArg!
+    let some congruence ← withLocalDeclD `x domain fun x => do
+        let some inner ← proveBindStructurally? (mkApp predicate x).headBeta (mkApp impl x)
+            (binders - 1) | return none
+        return some (← mkLambdaFVars #[x] inner)
+      | return none
+    return some (← mkAppM ``exists_congr #[congruence])
+  return none
+
+/-- `sko_forall` and `sko_ex`, structurally: from `body : P ε ↔ ψ`, where `ε` is the
+anchor's choice term for each of `binders` quantifiers, prove `(Q x, P x) ↔ ψ` with
+`forall_iff_epsilon` or `exists_iff_epsilon`. -/
+private def proveSkolemStructurally? (ctx : TermCtx) (rule : String) (conclusion body : Expr)
+    (binders : Nat) : MetaM (Option Expr) := do
+  let some (lhs, _) := (← whnfR conclusion).iff? | return none
+  let mut current := lhs
+  let mut chain : Option Expr := none
+  for _ in [:binders] do
+    let current' ← whnfR current
+    let (domain, predicate, lemma) ←
+      if rule == "sko_forall" then
+        let .forallE name domain body _ := current' | return none
+        pure (domain, Expr.lam name domain body .default, ``forall_iff_epsilon)
+      else
+        unless current'.isAppOfArity ``Exists 2 do return none
+        pure (current'.appFn!.appArg!, current'.appArg!, ``exists_iff_epsilon)
+    let some nonempty ← nonemptyProof? ctx domain | return none
+    let step ← mkAppM lemma #[nonempty, predicate]
+    let some (_, next) := (← inferType step).iff? | return none
+    chain ← match chain with
+      | none => pure (some step)
+      | some previous => pure (some (← mkAppM ``Iff.trans #[previous, step]))
+    current := next.headBeta
+  let some steps := chain | return none
+  try return some (← mkAppM ``Iff.trans #[steps, body]) catch _ => return none
+
 /-- Replay a parsed Alethe proof into a Lean proof of `False`.
 
 `facts` maps a `crush_fact_<n>` assumption id to the Lean proof of that hypothesis (from
 `TranslateState.facts`); `symbols` is the emitted-symbol → Lean-term map. -/
 partial def replay (proof : AletheProof) (rawSexps : Array Sexp)
-    (facts : Std.HashMap String Expr) (symbols : Std.HashMap String Expr) :
+    (facts : Std.HashMap String Expr) (symbols : Std.HashMap String Expr)
+    (encodingEvidence : Array Expr := #[]) :
     TacticM (Except ReplayFailure Expr) := do
   -- Collect named bindings before annotation stripping discards their definitions.
   let named := rawSexps.foldl (fun acc s => collectNamed s acc) {}
   let decoders ← getReplayTermHandlers
   let replayRules ← getReplayRuleHandlers
-  let ctx : TermCtx := { symbols, named, decoders }
+  -- Inhabitation evidence for `choice` terms over types without a `Nonempty` instance.
+  let nonempty ← nonemptyEvidence (encodingEvidence ++ facts.toArray.map (·.2))
+  let namedCache ← NamedCache.new
+  let ctx : TermCtx := { symbols, named, decoders, nonempty, namedCache := some namedCache }
   let failureRef ← IO.mkRef none
   let telemetry ← ReplayTelemetrySession.start
   let referenceCounts := premiseReferenceCounts proof.commands
@@ -1068,7 +1363,7 @@ where
         -- axioms remain unavailable to every later inference.
         match facts.get? id with
         | some sourceProof =>
-          let some target ← toExpr? ctx 64 term
+          let some target ← toExpr? ctx (← nestingFuel) term
             | rememberFailure failureRef {
                 kind := .termGap
                 stepId := some id
@@ -1094,7 +1389,7 @@ where
           let proof := mkApp2 (mkConst ``id [Level.zero]) target proof
           env := env.insert id { proof, clause := target, literals := #[target] }
         | none =>
-          match ← toExpr? ctx 64 term with
+          match ← toExpr? ctx (← nestingFuel) term with
           | some target =>
             let target ← replayToProp target
             if let some proof ←
@@ -1147,7 +1442,7 @@ where
       scopedProofs id clause rule premises args
     let method := (result.map fun result => result.2).getD "failed"
     let elapsed ← telemetry.record id rule method result.isSome started
-    if elapsed >= slowReplayTraceNanos then
+    if elapsed >= slowReplayTraceNanos && (← isTracingEnabledFor `crush.replay) then
       let targetExpr := (result.map fun replayed => replayed.1.clause).getD (mkConst ``False)
       let target := (toString (← ppExpr targetExpr)).replace "\n" " "
       let premiseClauses ← premises.filterMap (env.get? ·)
@@ -1168,7 +1463,7 @@ where
       (clause : Array Sexp) (rule : String) (premises : Array String)
       (args : Array Sexp) : TacticM (Option (ClauseProof × String)) := do
     let decodeStarted ← telemetry.mark
-    let targetLiterals? ← clauseLiteralsToExprs? ctx 64 clause
+    let targetLiterals? ← clauseLiteralsToExprs? ctx (← nestingFuel) clause
     let some targetLiterals := targetLiterals?
       | trace[crush.result] "alethe replay: declined (untranslatable clause at {id}: \
                              {clause})"
@@ -1194,122 +1489,160 @@ where
             detail := s!"referenced premise `{premise}` has no replayed proof" }
           return none
       premiseProofs := premiseProofs.push pf
-    let prems := premiseProofs.map (·.proof)
-    let replayContext : ReplayRuleContext := {
-      stepId := id
-      rule
-      target
-      targetLiterals
-      premises := premiseProofs
-      args
-      scopedProofs
-      decodeTerm := toExpr? ctx 64
-      decodeSort := sortToType? ctx
-      toProp := replayToProp
-    }
+    let actualProofs := premiseProofs.map (·.proof)
     let dispatchStarted ← telemetry.mark
-    let initialStructural : Option (Expr × String) ←
-      if premiseProofs.isEmpty then
-        if let some proof ← proveReflexiveClause? target then
-          pure (some (proof, "structural:reflexivity"))
-        else if let some theoremName := boolXorTheorem? rule then
-          let proof? ← proveBoolClause? theoremName target targetLiterals
-          pure (proof?.map fun proof : Expr => (proof, "structural:bool-xor"))
-        else if rule == "equiv_pos1" || rule == "equiv_pos2" ||
-            rule == "equiv_neg1" || rule == "equiv_neg2" then
-          let proof? ← proveIffRuleClause? rule target targetLiterals
-          pure (proof?.map fun proof : Expr => (proof, "structural:iff-clause"))
-        else if rule == "implies" || rule == "implies_neg1" ||
-            rule == "implies_neg2" then
-          let proof? ← proveImplicationRuleClause? rule target targetLiterals
-          pure (proof?.map fun proof : Expr => (proof, "structural:implies-clause"))
-        else if rule == "and_neg" || rule == "and_intro" then
-          let proof? ← proveConjunctionTautologyClause? target targetLiterals
-          pure (proof?.map fun proof : Expr => (proof, "structural:and-tautology"))
-        else if let some proof ← proveProjectionClause? target targetLiterals then
-          pure (some (proof, "structural:projection"))
+    let handlerError ← IO.mkRef (none : Option MessageData)
+    -- Prove the step over local premises, then apply it to their proofs: no premise proof
+    -- then sits under a binder, where abstraction would copy it at every depth, and an
+    -- auxiliary theorem checks only this step.
+    let stepProof? : Option StepProof ←
+        withLocalDeclsDND (premiseProofs.map fun p => (`hpremise, p.clause)) fun locals => do
+      let premiseProofs := premiseProofs.zipWith (fun p h => { p with proof := h }) locals
+      let prems := locals
+      let replayContext : ReplayRuleContext := {
+        stepId := id
+        rule
+        target
+        targetLiterals
+        premises := premiseProofs
+        args
+        scopedProofs
+        decodeTerm := toExpr? ctx (← nestingFuel)
+        decodeSort := sortToType? ctx
+        toProp := replayToProp
+      }
+      let initialStructural : Option (Expr × String) ←
+        -- A premise that already is the conclusion (e.g. `or` on a one-literal clause).
+        if let some premise := premiseProofs.find? fun premise =>
+            premise.clause.consumeMData == target.consumeMData then
+          pure (some (premise.proof, "structural:premise"))
+        else if premiseProofs.isEmpty then
+          if let some proof ← proveReflexiveClause? target then
+            pure (some (proof, "structural:reflexivity"))
+          else if let some theorems := xorTheorems? rule then
+            let proof? ← proveXorClause? theorems target targetLiterals
+            pure (proof?.map fun proof : Expr => (proof, "structural:xor"))
+          else if rule == "equiv_pos1" || rule == "equiv_pos2" ||
+              rule == "equiv_neg1" || rule == "equiv_neg2" then
+            let proof? ← proveIffRuleClause? rule target targetLiterals
+            pure (proof?.map fun proof : Expr => (proof, "structural:iff-clause"))
+          else if rule == "implies" || rule == "implies_neg1" ||
+              rule == "implies_neg2" then
+            let proof? ← proveImplicationRuleClause? rule target targetLiterals
+            pure (proof?.map fun proof : Expr => (proof, "structural:implies-clause"))
+          else if rule == "and_neg" || rule == "and_intro" then
+            let proof? ← proveConjunctionTautologyClause? target targetLiterals
+            pure (proof?.map fun proof : Expr => (proof, "structural:and-tautology"))
+          else if let some proof ← proveProjectionClause? target targetLiterals then
+            pure (some (proof, "structural:projection"))
+          else
+            pure none
+        else if premiseProofs.size == 1 then
+          if rule == "symm" then
+            let proof? ← proveSymmStep? target premiseProofs[0]!
+            pure (proof?.map fun proof : Expr => (proof, "structural:symm"))
+          else if rule == "and" then
+            let premise := premiseProofs[0]!
+            let proof? ← projectConjunct? premise.clause premise.proof target
+            pure (proof?.map fun proof : Expr => (proof, "structural:and"))
+          else if rule == "not_or" then
+            let proof? ← proveNotOrStep? target premiseProofs[0]!
+            pure (proof?.map fun proof : Expr => (proof, "structural:not-or"))
+          else if rule == "implies" then
+            let proof? ← proveImplicationPremiseClause? target premiseProofs[0]!
+            pure (proof?.map fun proof : Expr => (proof, "structural:implies-elim"))
+          else if rule == "not_and" then
+            let proof? ← proveNotAndClause? target targetLiterals premiseProofs[0]!
+            pure (proof?.map fun proof : Expr => (proof, "structural:not-and"))
+          else
+            let proof? ← proveIffClause? target premiseProofs[0]!
+            pure (proof?.map fun proof : Expr => (proof, "structural:iff"))
         else
           pure none
-      else if premiseProofs.size == 1 then
-        if rule == "implies" then
-          let proof? ← proveImplicationPremiseClause? target premiseProofs[0]!
-          pure (proof?.map fun proof : Expr => (proof, "structural:implies-elim"))
-        else if rule == "not_and" then
-          let proof? ← proveNotAndClause? target targetLiterals premiseProofs[0]!
-          pure (proof?.map fun proof : Expr => (proof, "structural:not-and"))
+      let structural : Option (Expr × String) ← match initialStructural with
+      | some result => pure (some result)
+      | none =>
+        if rule == "and_intro" then
+          let proof? ← proveAndIntroStep? target targetLiterals premiseProofs
+          pure (proof?.map fun proof : Expr => (proof, "structural:and-intro"))
+        else if rule == "cong" then
+          let proof? ← proveCongruenceStep? target premiseProofs
+          pure (proof?.map fun proof : Expr => (proof, "structural:congruence"))
+        else if rule == "trans" then
+          let proof? ← proveTransStep? target premiseProofs
+          pure (proof?.map fun proof : Expr => (proof, "structural:transitivity"))
+        else if (rule == "resolution" || rule == "th_resolution") &&
+            premiseProofs.size > 1 then
+          let proof? ← proveResolutionStep target targetLiterals premiseProofs
+          pure (proof?.map fun proof : Expr => (proof, "structural:resolution"))
+        else if (rule == "reordering" || rule == "contraction") &&
+            premiseProofs.size == 1 then
+          let proof? ← proveWeakeningStep target targetLiterals premiseProofs[0]!
+          pure (proof?.map fun proof : Expr => (proof, "structural:weakening"))
         else
-          let proof? ← proveIffClause? target premiseProofs[0]!
-          pure (proof?.map fun proof : Expr => (proof, "structural:iff"))
-      else
+          pure none
+      let structuralProof : Option StepProof ← match structural with
+      | some (proof, method) => do
+        let proof ← validateProofCandidate target proof
+          (validated := premiseProofs.map (·.proof) ++ scopedProofs)
+        pure (some { proof, method })
+      | none =>
         pure none
-    let structural : Option (Expr × String) ← match initialStructural with
-    | some result => pure (some result)
-    | none =>
-      if rule == "and_intro" then
-        let proof? ← proveAndIntroStep? target targetLiterals premiseProofs
-        pure (proof?.map fun proof : Expr => (proof, "structural:and-intro"))
-      else if rule == "cong" then
-        let proof? ← proveCongruenceStep? target premiseProofs
-        pure (proof?.map fun proof : Expr => (proof, "structural:congruence"))
-      else if rule == "trans" then
-        let proof? ← proveTransStep? target premiseProofs
-        pure (proof?.map fun proof : Expr => (proof, "structural:transitivity"))
-      else if rule == "resolution" && premiseProofs.size > 1 then
-        let proof? ← proveResolutionStep target targetLiterals premiseProofs
-        pure (proof?.map fun proof : Expr => (proof, "structural:resolution"))
-      else if (rule == "reordering" || rule == "contraction") &&
-          premiseProofs.size == 1 then
-        let proof? ← proveWeakeningStep target targetLiterals premiseProofs[0]!
-        pure (proof?.map fun proof : Expr => (proof, "structural:weakening"))
-      else
-        pure none
-    let structuralProof : Option StepProof ← match structural with
-    | some (proof, method) => do
-      pure (some { proof := ← validateProofCandidate target proof, method })
-    | none =>
-      pure none
-    let proof? : Option StepProof ← match structuralProof with
-    | some proof => pure (some proof)
-    | none =>
-      let result? ← runReplayRuleHandlersDetailed replayRules replayContext
-      pure (result?.map fun result => { proof := result.proof, method := result.source })
-    let proof? ← match proof? with
-    | some proof => pure (some proof)
-    | none => proveStepCore target prems rule args
-    let proof? ←
-      match proof? with
+      let proof? : Option StepProof ← match structuralProof with
       | some proof => pure (some proof)
       | none =>
-        if scopedProofs.isEmpty then
-          pure none
-        else
-          let result? ← proveStepCore target (prems ++ scopedProofs) rule args
-          pure (result?.map fun result =>
-            { result with method := result.method ++ ":scope" })
+        let result? ← runReplayRuleHandlersDetailed replayRules replayContext
+          (onError := fun message => handlerError.modify (·.orElse fun _ => some message))
+        pure (result?.map fun result => { proof := result.proof, method := result.source })
+      let proof? ← match proof? with
+      | some proof => pure (some proof)
+      | none => proveStepCore target prems rule args
+      let proof? ←
+        match proof? with
+        | some proof => pure (some proof)
+        | none =>
+          if scopedProofs.isEmpty then
+            pure none
+          else
+            let result? ← proveStepCore target (prems ++ scopedProofs) rule args
+            pure (result?.map fun result =>
+              { result with method := result.method ++ ":scope" })
+      let some replayed := proof? | return none
+      let stepFn ← mkLambdaFVars locals replayed.proof
+      if (rule == "resolution" || rule == "th_resolution") &&
+          (referenceCounts.getD id 0 > 1 ||
+            premiseProofs.size >= wideResolutionThreshold) then
+        -- Synchronous and uncached: under `Elab.async`, `addDecl` checks in the
+        -- background and re-adds a rejected theorem as an axiom, and the type-keyed
+        -- cache could hand this call a theorem created by an earlier `crush` call.
+        let aux ← withOptions (Elab.async.set · false) <|
+          mkAuxTheorem (← mkForallFVars locals target) stepFn (zetaDelta := true)
+            (kind? := some `crushAletheStep) (cache := false)
+        return some { replayed with proof := aux }
+      return some { replayed with proof := stepFn }
+    let proof? := stepProof?.map fun replayed =>
+      { replayed with proof := mkAppN replayed.proof actualProofs }
     let some replayed := proof?
-      | let premiseTypes ← prems.mapM fun premise => inferType premise
+      | let premiseTypes := premiseProofs.map (·.clause)
         telemetry.recordPhase id rule "dispatch:failed" dispatchStarted
         trace[crush.replay] "replay declined at {id}: rule={rule}, args={args}"
         trace[crush.result] "alethe replay: declined (rule `{rule}` at {id} not \
                              replayed; args: {args}; target: {target}; \
                              premises: {premiseTypes})"
-        rememberFailure failureRef {
-          kind := .ruleGap
-          stepId := some id
-          rule := some rule
-          term := some (clauseSexp clause)
-          detail := "Lean could not prove this concrete inference from its replayed premises" }
+        let detail := "Lean could not prove this concrete inference from its replayed premises"
+        -- A broken registered handler is reported, not only traced.
+        let failure : ReplayFailure ← match ← handlerError.get with
+          | some message => pure {
+              kind := .replayException, stepId := some id, rule := some rule
+              term := some (clauseSexp clause)
+              detail := s!"{detail}; {← message.toString}" }
+          | none => pure {
+              kind := .ruleGap, stepId := some id, rule := some rule
+              term := some (clauseSexp clause), detail }
+        rememberFailure failureRef failure
         return none
     telemetry.recordPhase id rule s!"dispatch:{replayed.method}" dispatchStarted
     let pf := replayed.proof
-    let pf ←
-      if rule == "resolution" &&
-          (referenceCounts.getD id 0 > 1 ||
-            premiseProofs.size >= wideResolutionThreshold) then
-        mkAuxTheorem target pf (zetaDelta := true)
-          (kind? := some `crushAletheStep)
-      else
-        pure pf
     return some ({ proof := pf, clause := target, literals := targetLiterals }, replayed.method)
 
   /-- Replay an anchored subproof or binder congruence and return its closed proof. -/
@@ -1361,7 +1694,7 @@ where
           detail := "anchor close is not an Alethe step" }
         return none
     let (assumptions, bodyStart) := collectAssumptions cmds (index + 1) close
-    let some conclusionLiterals ← clauseLiteralsToExprs? ctx 64 closeClause
+    let some conclusionLiterals ← clauseLiteralsToExprs? ctx (← nestingFuel) closeClause
       | trace[crush.result] "alethe replay: declined (untranslatable anchored \
                              conclusion {stepId})"
         rememberFailure failureRef {
@@ -1390,7 +1723,7 @@ where
             (locals : Array Expr) : TacticM (Option Expr) := do
           if h : j < assumptions.size then
             let (localId, localTerm) := assumptions[j]
-            let some hypTy ← toExpr? ctx 64 localTerm
+            let some hypTy ← toExpr? ctx (← nestingFuel) localTerm
               | trace[crush.result] "alethe replay: declined (untranslatable local assume \
                                      {localId})"
                 rememberFailure failureRef {
@@ -1412,6 +1745,15 @@ where
               | trace[crush.result] "alethe replay: declined (subproof {stepId} body)"
                 return none
             let implication ← mkLambdaFVars locals body
+            let structural ← tryCatchRuntimeEx
+              (proveSubproofStructurally? conclusion conclusionLiterals
+                (conclusionLiterals.extract locals.size conclusionLiterals.size)
+                implication locals.size)
+              fun _ => pure none
+            if let some proof := structural then
+              if let some proof ← validatedOrNone conclusion proof then
+                trace[crush.replay] "subproof {stepId} discharged structurally"
+                return some proof
             proveRegisteredStep ctx replayRules stepId "subproof" conclusion
               (#[implication] ++ scopedProofs) conclusionLiterals
         bindAssumptions 0 env #[]
@@ -1446,9 +1788,9 @@ where
                   term := some sort
                   detail := "binder sort could not be decoded as a Lean type" }
                 return none
-            withLocalDeclD name.toName type fun bound =>
+            withLocalDeclD name.toName type fun bound => do
               bindVariables (j + 1)
-                { innerCtx with locals := innerCtx.locals.insert name bound }
+                (← innerCtx.bindLocal name bound)
                 (locals.push bound)
           else
             applyAnchorAssignments failureRef innerCtx stepId closeRule anchorArgs
@@ -1459,6 +1801,14 @@ where
                 | trace[crush.result] "alethe replay: declined (bind anchor {stepId} body)"
                   return none
               let generalized ← mkLambdaFVars locals body
+              let structural ← tryCatchRuntimeEx (do
+                  let some (lhs, _) := (← whnfR conclusion).iff? | return none
+                  proveBindStructurally? lhs generalized locals.size)
+                fun _ => pure none
+              if let some proof := structural then
+                if let some proof ← validatedOrNone conclusion proof then
+                  trace[crush.replay] "bind {stepId} discharged structurally"
+                  return some proof
               proveStep conclusion (#[generalized] ++ scopedProofs) "bind"
         bindVariables 0 ctx #[]
       else if closeRule == "sko_forall" || closeRule == "sko_ex" then
@@ -1489,6 +1839,13 @@ where
             | trace[crush.result] "alethe replay: declined ({closeRule} anchor \
                                    {stepId} body)"
               return none
+          let structural ← tryCatchRuntimeEx
+            (proveSkolemStructurally? assignedCtx closeRule conclusion body assignments.size)
+            fun _ => pure none
+          if let some proof := structural then
+            if let some proof ← validatedOrNone conclusion proof then
+              trace[crush.replay] "{closeRule} {stepId} discharged structurally"
+              return some proof
           proveStep conclusion (#[body] ++ scopedProofs) closeRule
       else
         trace[crush.result] "alethe replay: declined (unsupported anchor rule \
@@ -1622,7 +1979,7 @@ where
               term := some sort
               detail := s!"sort of assignment `{name}` could not be decoded" }
             return none
-        let some value ← toExpr? ctx 64 valueTerm
+        let some value ← toExpr? ctx (← nestingFuel) valueTerm
           | trace[crush.result] "alethe replay: declined (untranslatable assignment \
                                  for {name})"
             rememberFailure failureRef {
@@ -1641,7 +1998,7 @@ where
             term := some valueTerm
             detail := s!"value of assignment `{name}` has the wrong Lean type" }
           return none
-        go (index + 1) { ctx with locals := ctx.locals.insert name value }
+        go (index + 1) (← ctx.bindLocal name value)
       else
         onDone ctx
     go 0 ctx

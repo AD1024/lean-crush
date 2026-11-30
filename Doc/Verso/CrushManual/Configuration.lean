@@ -66,9 +66,15 @@ example (p : Prop) (h : p) : p := by
 
 {optionDocs crush.timeout}
 
-The timeout applies independently to each solver query.
-A ground-first query followed by a quantified fallback can therefore use the
-budget twice.
+The timeout is a per-call limit.
+Each solver query gets what is left of it as the solver's own limit, and every
+query of the call is killed two seconds after it.
+A ground-instance query that runs first gets at most half of the timeout, rounded
+down to whole seconds but at least one, so the quantified fallback after it keeps
+the rest. The fallback is skipped when less than a second of the timeout remains.
+One `crush` call spends at most the timeout plus two seconds in solvers.
+A timeout of 0 means no limit: no backend gets a time-limit flag, and no query is
+killed.
 
 {optionDocs crush.save}
 
@@ -123,7 +129,21 @@ unsuccessful searches still cost time.
 {optionDocs crush.reconstruct}
 
 Use `"auto"` for ordinary checked proofs. `"core"` uses Z3 or cvc5's unsat
-core and Lean finishers; Bitwuzla supplies neither a core nor a certificate.
+core and Lean finishers; Bitwuzla supplies neither a core nor a certificate, so
+reconstruction then starts from every asserted fact.
+Under `"auto"`, Alethe replay and the kernel check of its proof may together
+use half of the heartbeats left, so the finishers still have the rest when
+replay is slow; `"alethe"` gives replay all of them. The limit is tested
+between kernel checks, not during one.
+The option is ignored under `crush.trust "trust"`.
+
+The configuration also decides what the solver is asked for.
+Under `"trust"`, a query asks for the verdict alone, plus an unsat core when
+`trace.crush.result` is on.
+A reconstructing policy asks for an unsat core, and for cvc5 an Alethe proof
+unless `crush.reconstruct` is `"core"`.
+Asking for cores and proofs changes solver heuristics, so a goal's verdict or
+time can differ between policies.
 
 With a reconstructing trust policy, `"alethe"` bypasses early proofs and
 requires a replayed cvc5 certificate. It fails on missing certificates or

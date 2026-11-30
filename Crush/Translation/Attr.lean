@@ -33,12 +33,16 @@ structure TranslationCtx where
   args      : Array Expr
   /-- Recurse into a subterm, producing an SMT term. -/
   emitTerm  : Expr → TranslateM SMT.Term
-  /-- Recurse into a type, producing an SMT sort. -/
+  /-- The SMT sort of a type. A lookup only: a sort handler's result decides its encoding. -/
   emitSort  : Expr → TranslateM SMT.SSort
   /-- Ensure a declaration (declare-fun/sort/datatype) is emitted for `key`,
       generating it via the supplied thunk on first request. Returns the symbol. -/
   declare   : (key : String) → (hint : String) →
                 (String → TranslateM (Array SMT.Command)) → TranslateM String
+  /-- A term without metadata, and if it is a variable standing for a shared `let`
+      value, that value. Subterms keep their `let` variables, so translating them keeps
+      the sharing. Generated lowerings open each subterm their pattern inspects. -/
+  openLet   : Expr → TranslateM Expr := TranslateM.openLet
 
 /-- A user translation handler. Returns `some t` to claim the term, or `none` to
 defer to the next handler / the default translator. Runs in `TranslateM`, so it
@@ -88,17 +92,23 @@ def TranslationCtx.hasInstanceHead (ctx : TranslationCtx) (i : Nat) (expected : 
   | some actual => actual.getAppFn.isConstOf expected
   | none => false
 
-/-- A user **sort** handler: claims a Lean *type* and maps it to an SMT sort. The
+/-- A user **sort** handler: claims a Lean *type* and chooses its SMT encoding. The
 `fn`/`args` of the `TranslationCtx` are the type's head constant and its arguments
-(`Map`, `#[Int, Bool]`), and `emitSort` recurses into the argument types. Returns
-`some s` to claim the type, `none` to defer.
+(`Map`, `#[Int, Bool]`), and `emitSort` looks up the sorts of other types. Returns
+`some enc` to claim the type, `none` to defer.
 
 This is the sort-level counterpart to `TranslationHandler`, needed to retarget a
 Lean type to a *theory* sort — e.g. encoding a finite map as SMT's `(Array K V)`
 rather than an uninterpreted datatype. Without it a user could remap a type's
 operations but not the type itself, so `(select m k)` would be applied to a
-datatype-sorted `m` and the script would be ill-sorted. -/
-abbrev SortHandler := TranslationCtx → TranslateM (Option SMT.SSort)
+datatype-sorted `m` and the script would be ill-sorted.
+
+`.sameAs T` shares `T`'s encoding, validity predicate included. `.full s` claims that every
+value of `s` stands for a value of the type. `.totalMap key value lookup` encodes a map as
+an SMT array read by `lookup`; Crush adds its guard. Lean passes values between definitionally
+equal types freely, so Crush refuses an encoding that gives a sort they share a different
+meaning. -/
+abbrev SortHandler := TranslationCtx → TranslateM (Option SortEncoding)
 
 instance : TypeName SortHandler := unsafe (TypeName.mk _ ``SortHandler)
 
