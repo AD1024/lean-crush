@@ -302,6 +302,14 @@ datatype again. A structure whose field type mentions an earlier field, such as
 has a single sort. The fallback is local: a structure with an opaque structure
 as a field remains a datatype.
 
+Type aliases, whether `abbrev` or `def`, translate like the type they unfold to,
+also inside other types: `Option MyNat` and `Option Nat` share one sort for
+`def MyNat := Nat`. An `@[irreducible]` definition stays an opaque sort. A type
+computed by recursion, such as `Tup n` with `Tup (n+1) = Nat × Tup n`, unfolds
+to a new type at every level; at most 64 datatype, array or function sorts are
+declared one inside another, and the type is opaque below that. A function type
+with more than 64 arguments is refused.
+
 String and concrete-width bitvector operations use their SMT theories:
 
 ```lean

@@ -234,6 +234,12 @@ has no sound way to translate these types. Restate the goal so that the type doe
 not appear, for example by stating a fact about `Fin n` as a fact about natural
 numbers below `n`, or prove the goal without `crush`.
 
+An error saying that an `@[irreducible]` type definition is used both as an opaque
+type and as its definition means that a fact was elaborated while the definition was
+unfolded, for example under `attribute [local semireducible]`. crush keeps
+irreducible type definitions opaque, as `whnf` does. Unfold the definition in the
+context first, or keep it opaque everywhere.
+
 Built-in sort keys also cannot capture a variable bound inside a translated
 quantifier or lambda. This includes quantified type variables: the translation
 cannot use one fixed SMT sort for all their possible instantiations. It also

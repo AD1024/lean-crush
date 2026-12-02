@@ -34,10 +34,10 @@ Lean expressions. Structural `Expr` equality includes universe levels and never
 elides deep terms, unlike pretty-printing. `tag` separates distinct symbol roles
 that happen to use the same expressions.
 
-Types need stronger normalization than terms: reducible aliases and projections
-can give definitionally equal types different syntax, but they must still map to
-one SMT sort. Put those expressions in `typeExprs`; ordinary term identity stays
-in `exprs` and is not unfolded. -/
+Types need stronger normalization than terms: aliases (`abbrev` or `def`) and
+projections can give definitionally equal types different syntax, but they must
+still map to one SMT sort. Put those expressions in `typeExprs`; ordinary term
+identity stays in `exprs` and is not unfolded. -/
 structure StructuralKey where
   tag       : String
   name      : Name := .anonymous
@@ -220,6 +220,12 @@ structure TranslateState where
   /-- Normalized forms of structural-key type components, which every symbol lookup
       would otherwise recompute with `reduceAll`. -/
   normalizedTypes : Std.HashMap Expr Expr := {}
+  /-- Whether each constant met at the head of a structural-key type component is a type
+      alias (`isTypeAliasConst`). -/
+  typeAliasConsts : Std.HashMap Name Bool := {}
+  /-- Number of datatype, finite-array and arrow sort declarations in progress, one inside
+      another (`withSortNesting`). -/
+  sortNesting : Nat := 0
   /-- SMT `let` variables in scope, with their values. -/
   letValues : Std.HashMap FVarId LetValue := {}
   /-- Captured `let` variables opened (`openLet`) by the handler running now. -/
@@ -280,6 +286,37 @@ def run {α : Type} (cfg : Config) (x : TranslateM α)
 @[inline] def getConfig : TranslateM Config := return (← get).cfg
 
 end TranslateM
+
+/-- Tag of the error `emitSort` raises when it refuses a type it cannot translate
+soundly (a dependent type). A datatype or finite-array declaration that meets it in
+a field rolls back and leaves its type opaque; other errors propagate. -/
+def sortRefusalTag : Name := `crush.sortRefusal
+
+/-- Whether `e` is a sort refusal (see `sortRefusalTag`). -/
+def isSortRefusal : Exception → Bool
+  | .error _ msg => msg.hasTag (· == sortRefusalTag)
+  | _ => false
+
+/-- How many datatype, finite-array and arrow sorts may be declared one inside another,
+and how many arguments an arrow sort may take.
+
+Written types are small, but a type computed by recursion, such as `Tup (fib 22)` for
+`Tup (n+1) = Nat × Tup n`, unfolds to a new type at every level. Declaring one SMT sort
+per level made translation time and script size grow without bound. -/
+def maxSortNesting : Nat := 64
+
+/-- Declare a sort that may contain further sort declarations. Past `maxSortNesting`
+nested declarations this is a sort refusal: the enclosing `declareDatatype?` or
+`declareFiniteArray?` rolls back and keeps that type opaque for the rest of the query,
+like a type with an untranslatable field. -/
+def withSortNesting {α : Type} (ty : Expr) (k : TranslateM α) : TranslateM α := do
+  let depth := (← get).sortNesting
+  if depth ≥ maxSortNesting then
+    throwError (MessageData.tagged sortRefusalTag
+      m!"crush: the type{indentExpr ty}\nnests more than {maxSortNesting} datatype, array \
+        or function sorts. crush keeps it opaque.")
+  modify fun st => { st with sortNesting := depth + 1 }
+  try k finally modify fun st => { st with sortNesting := depth }
 
 /-- Reject a universe parameter outside `allowed` in a trusted dependency. Such a
 parameter can only come from a library declaration's own universe parameters (for
@@ -399,20 +436,93 @@ def symbolFor (key : String) (hint : String) : TranslateM String := do
       nameToAtom := s.nameToAtom.insert name key }
     return name
 
+/-- Whether the constant `c` is a type alias: a definition producing a type (or type
+former) whose value only names other types. It may not recurse, match, or use a recursor,
+so unfolding it never computes. `@[irreducible]` definitions are not aliases: `whnf`,
+which `emitSort` uses, does not unfold them either. -/
+def isTypeAliasConst (c : Name) : TranslateM Bool := do
+  if let some known := (← get).typeAliasConsts[c]? then return known
+  let result ← compute
+  modify fun s => { s with typeAliasConsts := s.typeAliasConsts.insert c result }
+  return result
+where
+  compute : TranslateM Bool := do
+    let env ← getEnv
+    let some (.defnInfo info) := env.find? c | return false
+    if (← getReducibilityStatus c) == .irreducible then return false
+    unless ← Meta.isTypeFormerType info.type do return false
+    let computes := info.value.find? fun
+      | .const n _ =>
+        n == c || Meta.isMatcherCore env n || isRecCore env n || isAuxRecursor env n
+          || isNoConfusion env n || n == ``WellFounded.fix
+      | _ => false
+    return computes.isNone
+
+/-- Unfold type aliases (`isTypeAliasConst`) at the head of `e`. -/
+private partial def unfoldTypeAliases (e : Expr) : TranslateM Expr := do
+  let e := e.consumeMData.headBeta
+  let .const c levels := e.getAppFn | return e
+  unless ← isTypeAliasConst c do return e
+  let some (.defnInfo info) := (← getEnv).find? c | return e
+  unless info.levelParams.length == levels.length do return e
+  unfoldTypeAliases ((info.value.instantiateLevelParams info.levelParams levels).beta
+    e.getAppArgs)
+
+/-- Unfold type aliases in `e` and in its type components: arguments that are types, and
+both sides of a non-dependent arrow. Value arguments are left alone, so nothing is
+evaluated. `whnf` unfolds the same aliases at the head of a type, so without this
+`Option MyNat` and `Option Nat` (with `def MyNat := Nat`) got two SMT sorts for one type.
+
+A type that names no alias is returned unchanged without being walked. Otherwise each
+shared subterm is visited once, so a type built as a DAG, such as `Prod T T` nested
+many times, costs time linear in its size. -/
+private partial def unfoldTypeAliasComponents (e : Expr) : TranslateM Expr := do
+  -- `getUsedConstants` visits each shared subterm once.
+  unless ← e.getUsedConstants.anyM isTypeAliasConst do return e
+  let (result, _) ← (go e).run {}
+  return result
+where
+  go (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    if let some done := (← get)[e]? then return done
+    let result ← visit e
+    modify fun cache => cache.insert e result
+    return result
+  visit (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    Core.checkSystem "crush"
+    let e ← unfoldTypeAliases e
+    match e with
+    | .forallE _ d b _ =>
+      if b.hasLooseBVars then return e
+      return e.updateForallE! (← go d) (← go b)
+    | .app .. =>
+      let args ← e.getAppArgs.mapM fun a => do
+        if a.hasLooseBVars then return a
+        let isType ← try pure (← Meta.whnfR (← Meta.inferType a)).isSort catch _ => pure false
+        if isType then go a else return a
+      return mkAppN e.getAppFn args
+    | _ => return e
+
 /-- Normalize expression-derived identities before lookup.
 
 All expressions have metavariables instantiated and universe levels normalized.
 Type components additionally undergo recursive reducible reduction, which
 canonicalizes abbreviations and record projections below an outer type
-constructor. This is deliberately not applied to `exprs`: unfolding a function
-head or closure body would erase the term identity those keys represent. -/
+constructor, and unfolding of type aliases (`unfoldTypeAliasComponents`). This is
+deliberately not applied to `exprs`: unfolding a function head or closure body would
+erase the term identity those keys represent. -/
 private def normalizeStructuralKey (key : StructuralKey) : TranslateM StructuralKey := do
   let exprs ← key.exprs.mapM fun e => do
     Meta.Sym.normalizeLevels (← instantiateMVars e)
   let typeExprs ← key.typeExprs.mapM fun e => do
     let e ← instantiateMVars e
     if let some normalized := (← get).normalizedTypes[e]? then return normalized
-    let normalized ← Meta.Sym.normalizeLevels (← Meta.withReducible <| Meta.reduceAll e)
+    let mut reduced ← Meta.withReducible <| Meta.reduceAll e
+    -- An alias may name an `abbrev` that names another alias; alternate to a fixed point.
+    for _ in [0:8] do
+      let unfolded ← unfoldTypeAliasComponents reduced
+      if unfolded == reduced then break
+      reduced ← Meta.withReducible <| Meta.reduceAll unfolded
+    let normalized ← Meta.Sym.normalizeLevels reduced
     modify fun s => { s with normalizedTypes := s.normalizedTypes.insert e normalized }
     return normalized
   return { key with exprs, typeExprs }

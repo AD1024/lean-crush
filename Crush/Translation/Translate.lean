@@ -5,6 +5,7 @@ import Crush.Translation.Monad
 import Crush.Translation.Attr
 import Crush.Translation.Theories
 import Crush.Translation.HOEncoding
+import Crush.Util.Budget
 
 /-!
 # The translation driver: `Expr → SMT.Term`
@@ -286,7 +287,12 @@ An actual local value or a `Nonempty` instance justifies an unguarded carrier;
 otherwise its SMT sort needs a predicate restricting it to Lean inhabitants.
 
 Do not consult translation's extended local context: a hypothetical field
-`x : Empty` introduced while inspecting `Option Empty` is not a witness. -/
+`x : Empty` introduced while inspecting `Option Empty` is not a witness.
+
+The search runs under a local budget. Comparing types computed by recursion, such as
+`Tup 17711` with `Nat × Tup 17646`, can unfold them level by level until a runtime
+limit; then there is no evidence, and the carrier keeps its guard. The result is cached,
+so every use in the query agrees. -/
 private def knownNonemptyCarrier (ty : Expr) : TranslateM Bool := do
   let ty ← instantiateMVars ty
   let st ← get
@@ -294,16 +300,18 @@ private def knownNonemptyCarrier (ty : Expr) : TranslateM Bool := do
   let expected ← mkAppM ``Nonempty #[ty]
   let evidence? ← (show MetaM (Option Expr) from withLCtx st.inputLCtx st.inputLocalInstances do
     withoutModifyingState <| withNewMCtxDepth do
-      for decl in st.inputLCtx do
-        if decl.isImplementationDetail then continue
-        if ← isDefEqGuarded decl.type ty then
-          return some (← instantiateMVars (← mkAppM ``Nonempty.intro #[decl.toExpr]))
-        let prop ← whnf decl.type
-        if prop.isAppOfArity ``Nonempty 1 then
-          if ← isDefEqGuarded prop.appArg! ty then return some decl.toExpr
-      try
-        return some (← instantiateMVars (← synthInstance expected))
-      catch _ => return none)
+      let search : MetaM (Option Expr) := do
+        for decl in st.inputLCtx do
+          if decl.isImplementationDetail then continue
+          if ← isDefEqGuarded decl.type ty then
+            return some (← instantiateMVars (← mkAppM ``Nonempty.intro #[decl.toExpr]))
+          let prop ← whnf decl.type
+          if prop.isAppOfArity ``Nonempty 1 then
+            if ← isDefEqGuarded prop.appArg! ty then return some decl.toExpr
+        try
+          return some (← instantiateMVars (← synthInstance expected))
+        catch _ => return none
+      return (← withLocalBudget search).join)
   let nonempty ← match evidence? with
     | some evidence => TranslateM.recordEncodingEvidence expected evidence
     | none => pure false
@@ -765,16 +773,6 @@ where
     modify (·.insert (e, depth) n)
     return n
 
-/-- Tag of the error `emitSort` raises when it refuses a type it cannot translate
-soundly (a dependent type). A datatype or finite-array declaration that meets it in
-a field rolls back and leaves its type opaque; other errors propagate. -/
-def sortRefusalTag : Name := `crush.sortRefusal
-
-/-- Whether `e` is a sort refusal (see `sortRefusalTag`). -/
-def isSortRefusal : Exception → Bool
-  | .error _ msg => msg.hasTag (· == sortRefusalTag)
-  | _ => false
-
 /-- Tag nested inside `sortRefusalTag` when two encodings of types Lean passes values between
 conflict. -/
 def encodingConflictTag : Name := `crush.encodingConflict
@@ -1022,7 +1020,7 @@ mutual
     TranslateM.recordSymbolExpr sortName ty
     let appHead ← withLocalDeclD `fn ty fun fn => mkLambdaFVars #[fn] fn
     TranslateM.recordSymbolExpr appName appHead
-    if !(← declaredSort sortName) then
+    if !(← declaredSort sortName) then withSortNesting ty do
       markSortDeclared sortName
       TranslateM.emitCommand (.declSort sortName 0)
       let argSorts ← shape.args.mapM emitSort
@@ -1478,7 +1476,9 @@ mutual
     if (← TranslateM.structuralSymbol? key).isSome then
       return some (← declareFiniteArray elem)
     if ← TranslateM.isOpaqueStructural key then return none
-    if let some enc ← withRefusalRollback (declareFiniteArray elem) then
+    let arrayTy ← finiteArrayInstance elem
+    if let some enc ←
+        withRefusalRollback (withSortNesting arrayTy (declareFiniteArray elem)) then
       return some enc
     TranslateM.markOpaqueStructural key
     return none
@@ -1734,7 +1734,9 @@ mutual
       checkSharedDatatype name n levels typeArgs
       return some name
     if ← TranslateM.isOpaqueStructural key then return none
-    if let some name ← withRefusalRollback (declareDatatype n levels typeArgs) then
+    let ty := mkAppN (mkConst n levels) typeArgs
+    if let some name ←
+        withRefusalRollback (withSortNesting ty (declareDatatype n levels typeArgs)) then
       return some name
     for m in (← getConstInfoInduct n).all do
       TranslateM.markOpaqueStructural (datatypeKey m levels typeArgs)
