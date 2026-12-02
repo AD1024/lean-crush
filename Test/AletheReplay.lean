@@ -496,9 +496,13 @@ theorem bitvec_sum_budget_falls_back (x y : BitVec 32) (h : x + y = 0#32) :
 #print axioms bitvec_sum_budget_falls_back
 
 -- At 16 bits replay finishes, but the kernel check of its proof exhausts replay's half of
--- the heartbeats. Heartbeat counts are deterministic, but a change to replay can move them.
+-- the heartbeats. Heartbeat counts are deterministic, but a change to replay or to Lean can
+-- move them. The whole replay now fits in the default budget; with this file's context,
+-- 160000 to 185000 heartbeats decline at final validation, 150000 declines at a replay
+-- step, and 195000 succeeds.
 /-- [crush.result] alethe replay: declined (replay-exception: final validation: -/
 #guard_msgs(trace, substring := true) in
+set_option maxHeartbeats 175000 in
 set_option trace.crush.result true in
 theorem bitvec_sum_validation_falls_back (x y : BitVec 16) (h : x + y = 0#16) :
     y + x = 0#16 := by

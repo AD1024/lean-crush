@@ -81,7 +81,7 @@ register_crush_replay rule low <<
     simp_all (failIfUnchanged := false) only
       [eq_iff_iff, intForallNonneg, intExistsNonneg, intDivGuard, intModGuard, intSubGuard]
     simp_all (failIfUnchanged := false) only
-      [Int.ofNat_eq_coe, ← Nat.ToInt.natCast_ofNat, Int.toNat_sub,
+      [Int.ofNat_eq_natCast, ← Nat.ToInt.natCast_ofNat, Int.toNat_sub,
        ← Int.natCast_add, ← Int.natCast_mul, ← Int.natCast_ediv, ← Int.natCast_emod,
        Int.toNat_natCast, Int.ofNat_lt, Int.ofNat_le, Int.ofNat_inj]
     <;> grind (ematch := 0) only
