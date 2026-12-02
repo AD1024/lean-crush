@@ -471,20 +471,36 @@ private partial def unfoldTypeAliases (e : Expr) : TranslateM Expr := do
 /-- Unfold type aliases in `e` and in its type components: arguments that are types, and
 both sides of a non-dependent arrow. Value arguments are left alone, so nothing is
 evaluated. `whnf` unfolds the same aliases at the head of a type, so without this
-`Option MyNat` and `Option Nat` (with `def MyNat := Nat`) got two SMT sorts for one type. -/
+`Option MyNat` and `Option Nat` (with `def MyNat := Nat`) got two SMT sorts for one type.
+
+A type that names no alias is returned unchanged without being walked. Otherwise each
+shared subterm is visited once, so a type built as a DAG, such as `Prod T T` nested
+many times, costs time linear in its size. -/
 private partial def unfoldTypeAliasComponents (e : Expr) : TranslateM Expr := do
-  let e ← unfoldTypeAliases e
-  match e with
-  | .forallE n d b bi =>
-    if b.hasLooseBVars then return e
-    return .forallE n (← unfoldTypeAliasComponents d) (← unfoldTypeAliasComponents b) bi
-  | .app .. =>
-    let args ← e.getAppArgs.mapM fun a => do
-      if a.hasLooseBVars then return a
-      let isType ← try pure (← Meta.whnfR (← Meta.inferType a)).isSort catch _ => pure false
-      if isType then unfoldTypeAliasComponents a else return a
-    return mkAppN e.getAppFn args
-  | _ => return e
+  -- `getUsedConstants` visits each shared subterm once.
+  unless ← e.getUsedConstants.anyM isTypeAliasConst do return e
+  let (result, _) ← (go e).run {}
+  return result
+where
+  go (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    if let some done := (← get)[e]? then return done
+    let result ← visit e
+    modify fun cache => cache.insert e result
+    return result
+  visit (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    Core.checkSystem "crush"
+    let e ← unfoldTypeAliases e
+    match e with
+    | .forallE _ d b _ =>
+      if b.hasLooseBVars then return e
+      return e.updateForallE! (← go d) (← go b)
+    | .app .. =>
+      let args ← e.getAppArgs.mapM fun a => do
+        if a.hasLooseBVars then return a
+        let isType ← try pure (← Meta.whnfR (← Meta.inferType a)).isSort catch _ => pure false
+        if isType then go a else return a
+      return mkAppN e.getAppFn args
+    | _ => return e
 
 /-- Normalize expression-derived identities before lookup.
 

@@ -66,6 +66,20 @@ example : g (fun _ => 0) = g (fun _ => 1) := by
   have H : ∀ f : F, g f = f 0 := fun _ => rfl
   crush
 
+def phantomOp (_ : Type) (v : Empty) : Empty := v
+
+-- Unfolding visits each shared subterm once. Built as `Prod T T` 28 times over a `def`
+-- alias, this type is a DAG that a tree walk would visit 2^28 times.
+set_option maxHeartbeats 20000 in
+run_meta do
+  let mut ty := mkConst ``MyNat
+  for _ in [0:28] do
+    ty := mkApp2 (mkConst ``Prod [.zero, .zero]) ty ty
+  let term ← withLocalDeclD `v (mkConst ``Empty) fun v => do
+    let app := mkApp2 (mkConst ``phantomOp) ty v
+    mkForallFVars #[v] (← mkEq app app)
+  discard <| TranslateM.run {} (emitTerm term)
+
 /-! ## Shared sorts keep their validity guards
 
 These hypotheses are true. Without the `Nat` guard of the alias, the solver could pick
