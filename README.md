@@ -24,7 +24,11 @@ Commands marked **Host** run on the evaluation machine. Commands marked
 ### Requirements
 
 - A Linux machine with Git and Docker installed, and permission to run Docker.
-- Native amd64 or arm64 execution.
+- Native amd64 (x86-64) execution. The LeanHammer lane uses Zipperposition, which
+  has no arm64 Linux release; the image build checks that it runs and stops on
+  arm64. An arm64 image for the other lanes can be built with
+  `--build-arg LEANHAMMER_LANE=false`, but `run-experiments.sh` measures every
+  lane, so do not use such an image for the full evaluation.
 - Internet access to GitHub, package repositories, and Lean cache servers.
 - Time: ~8 hours, potentially overnight or longer when dependencies must build from source.
   Budget approximately 32 GB RAM and 100 GB free disk space.
@@ -48,6 +52,10 @@ make files created in the mounted checkout belong to your host user.
 
 The image installs Ubuntu 24.04, Lean 4.32.2 and 4.24.0, external cvc5 1.3.4,
 Z3 5.1.0, Matplotlib 3.11.2, and the native compilation and PDF-rendering tools.
+For the LeanHammer lane it also downloads the Zipperposition 2.1 binary that
+lean-auto fetches when a benchmark tree is built, and proves a formula with it.
+LeanHammer itself, Duper, lean-auto, lean-smt and the premise selector are
+fetched and built by the benchmark scripts at their pinned revisions.
 
 ### Start a container and open its shell
 
@@ -132,6 +140,7 @@ Choose a `PROFILES` value below and use a separate output directory for each run
 | `duper-only` | Duper |
 | `grind-only` | grind |
 | `smt-only` | lean-smt |
+| `hammer` | LeanHammer |
 
 To resume an interrupted run after resolving the error and stopping the previous
 process, prepend `RESUME=true` to the same command, retaining its `PROFILES` and
@@ -173,12 +182,12 @@ ae_status=$?
 printf '%s\n' "$ae_status" > BenchmarkResults/docker-eval/exit-status.txt
 ```
 
-Use `--out` once for a new output directory. The script automatically provisions the benchmark dependencies, measures all seven backends, and generates reports and plots from the new measurements.
+Use `--out` once for a new output directory. The script automatically provisions the benchmark dependencies, measures all eight backends, and generates reports and plots from the new measurements.
 
 The 4 paper benchmark suites are Curated (20 VCs), Cashmere (38), Velvet (504), and PLean
-(192): **754 VCs per backend**. The 7 backends are lean-auto,
-Duper, `grind`, lean-smt, Crush trusting SMT results, Crush with Alethe replay,
-and Crush combining Alethe replay with core-guided reconstruction. The harness
+(192): **754 VCs per backend**. The 8 backends are lean-auto,
+Duper, `grind`, lean-smt, LeanHammer, Crush trusting SMT results, Crush with
+Alethe replay, and Crush combining Alethe replay with core-guided reconstruction. The harness
 also measures four Loom VCs, which are excluded from the paper plots and tables.
 
 Leave the benchmark settings at their defaults. The five-second limit applies

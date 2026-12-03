@@ -86,6 +86,45 @@ RUN set -eux; \
     ln -s /opt/lean-crush-env/z3/bin/z3 /usr/local/bin/z3; \
     cvc5 --version; z3 --version
 
+# The LeanHammer lane. LeanHammer, Duper, lean-auto, lean-smt and the premise
+# selector are Lean packages the benchmark scripts fetch and build at their
+# pinned revisions, with the toolchains and the C++ setup below. The one
+# program that comes from outside is Zipperposition 2.1, which LeanHammer's
+# Duper strategy asks for premises: lean-auto downloads it when a benchmark
+# tree builds it. Its Linux release is an x86-64 binary. On arm64 the download
+# still succeeds, the binary cannot run, and LeanHammer only warns and drops
+# the strategy, so the lane would be measured without it. Fetch the same asset
+# here and prove a formula with it, so the image builds only where the lane is
+# complete. For an arm64 image of the other lanes, pass
+# --build-arg LEANHAMMER_LANE=false and do not measure LeanHammer with it.
+# The SHA-256 is the release asset's digest; unzip and curl, which lean-auto
+# uses for the download, are installed above.
+ARG LEANHAMMER_LANE=true
+RUN set -eux; \
+    if [ "${LEANHAMMER_LANE}" != true ]; then \
+      printf 'LeanHammer lane not checked: do not measure it with this image.\n'; \
+      printf 'false\n' > /opt/lean-crush-env/leanhammer-lane; \
+      exit 0; \
+    fi; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    if [ "$arch" != amd64 ]; then \
+      printf 'The LeanHammer lane needs Zipperposition, released for x86-64 Linux only; this image is %s.\n' "$arch" >&2; \
+      printf 'Build on amd64, or pass --build-arg LEANHAMMER_LANE=false and leave that lane out.\n' >&2; \
+      exit 1; \
+    fi; \
+    download_dir="$(mktemp -d)"; \
+    trap 'rm -rf "$download_dir"' EXIT; \
+    cd "$download_dir"; \
+    curl -fL --retry 3 --connect-timeout 30 \
+      "https://github.com/sneeuwballen/zipperposition/releases/download/2.1/zipperposition-bin-ubuntu-latest-4.12.x.exe.zip" -o zipperposition.zip; \
+    printf '%s  %s\n' e42d4047bc2d1ae07743e2871dfcebebf8e7cf7cf9b2fbf8bd3675a856312ea3 zipperposition.zip | sha256sum -c -; \
+    unzip -q zipperposition.zip; \
+    chmod +x zipperposition.exe; \
+    ./zipperposition.exe --version; \
+    printf 'fof(a, axiom, p).\nfof(c, conjecture, p).\n' > check.p; \
+    ./zipperposition.exe check.p | grep -F 'SZS status Theorem'; \
+    printf 'true\n' > /opt/lean-crush-env/leanhammer-lane
+
 # A virtual environment avoids Ubuntu's externally-managed Python restriction.
 # librsvg2-bin above supplies rsvg-convert, used for the SVG figure PDFs.
 RUN python3 -m venv /opt/eval-python \
@@ -130,7 +169,8 @@ for version in sorted(versions):
 PY
 
 # Compile the pinned C++ binding during image construction, exercising the
-# exact FFI target that failed during PLean setup. The benchmark setup builds
+# exact FFI target that failed during PLean setup. lean-smt needs it, and so
+# does LeanHammer, whose SMT strategy is lean-smt. The benchmark setup builds
 # the remaining Lean modules; this check runs no benchmarks and keeps no outputs.
 RUN python3 - <<'PY'
 import json

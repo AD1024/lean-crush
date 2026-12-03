@@ -19,7 +19,7 @@ said 196. Measured once, a lane cannot disagree with itself.
 | `../run-experiments.sh` | **Everything: measures all lanes, then draws all figures** |
 | `benchmark-curated.sh` | One suite: the curated obligations, one backend per branch |
 | `benchmark-corpora.sh` | One suite: Loom, Cashmere, Velvet |
-| `benchmark-plean-shared.py` | PLean: shared scaffold for all seven lanes |
+| `benchmark-plean-shared.py` | PLean: shared scaffold for all eight lanes |
 | `setup-plean-shared.py` | Automatically provision isolated, pinned PLean dependencies and compiler builds |
 | `prepare-plean-shared.py` | Generate matching modern and Auto-compatible PLean sources |
 | `benchmark-plean.sh` | Legacy PLean driver; its input-generation helper is reused by the shared runner |
@@ -175,7 +175,8 @@ bash run-experiments.sh
 
 Writes `BenchmarkResults/experiments-<stamp>/` holding `curated/`, `corpora/`,
 `plean/` and `figures/`. Every lane the paper reports is measured: Auto, Duper,
-`grind`, lean-smt, and Crush's trusted, strict-Alethe and portfolio lanes.
+`grind`, lean-smt, and Crush's trusted, strict-Alethe and portfolio lanes. The
+LeanHammer lane (`hammer`) is measured too.
 
 | Option | Meaning |
 |---|---|
@@ -192,9 +193,10 @@ Writes `BenchmarkResults/experiments-<stamp>/` holding `curated/`, `corpora/`,
 | `REPEATS` | `1` | Repeats per VC; one for every case study |
 | `SOLVER` | `cvc5` | lean-smt cannot run under z3, so the run refuses anything else |
 | `TIMEOUT` | `5` | Per-query solver seconds |
+| `PREPROCESS` | `none` | Preprocessing every Loom/Velvet lane gets: `none` or `loom` (Loom's simp set first) |
 | `CRUSH_MODES` | `verify alethe portfolio` | Adjustable for Curated/corpora; fixed for shared PLean |
 | `CURATED_TREES` | `BenchmarkResults/curated-trees` | One Lake build per Curated branch |
-| `SMT_TREE_ROOT` | `BenchmarkResults/trees` | lean-smt worktrees, one per corpus |
+| `SMT_TREE_ROOT` | `BenchmarkResults/trees` | lean-smt and LeanHammer worktrees, one per corpus |
 | `Z3_BIN`, `CVC5_BIN` | from `PATH` | Pin the solver binaries |
 | `PLEAN_SHARED_CONFIG` | unset | Environment-file alternative to `--plean-config` |
 
@@ -245,17 +247,19 @@ MEASUREMENTS_ROOT=/tmp/eval bash scripts/render-paper-artifacts.sh out/
 `run-experiments.sh` calls these; use them directly when iterating.
 
 ```sh
-PROFILES="crush-verify crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt" \
+PROFILES="crush-verify crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt hammer" \
 OUT_DIR=<dir>/curated bash scripts/benchmark-curated.sh
 
-RUN_CURATED=false RUN_SMT=true CRUSH_MODES="verify alethe portfolio" \
+RUN_CURATED=false RUN_SMT=true RUN_HAMMER=true CRUSH_MODES="verify alethe portfolio" \
 OUT_DIR=<dir>/corpora bash scripts/benchmark-corpora.sh
 
 bash run-experiments.sh --suites plean --skip_figures --out <dir>
 ```
 
 Each writes one directory holding `measurements.tsv`, `profile-events.tsv` and
-the reports regenerated from them. A dataset is just those directories side by
+the reports regenerated from them, including `failures.tsv`,
+`failure-reasons.tsv` and `head-to-head-reasons.tsv`; `explain-wins.py`
+summarizes the last two across suites. A dataset is just those directories side by
 side, which is why no merge step exists.
 
 The curated suite keeps one backend per branch of
@@ -264,7 +268,8 @@ backend's dependencies reach another's environment:
 
 | Branch | Lane | Pinned commit |
 |---|---|---|
-| `main` | `grind-only` | `cda392a8cac1bd700c6569e981a55c7bc6f6977f` |
+| `main` + [`curated-grind`](patches/curated-grind.patch.in) | `grind-only` (passes only global premises) | `cda392a8cac1bd700c6569e981a55c7bc6f6977f` |
+| `main` + [`curated-hammer`](patches/curated-hammer.patch.in) | `hammer` (LeanHammer) | `cda392a8cac1bd700c6569e981a55c7bc6f6977f` |
 | `auto` | `auto-smt` (lean-auto translating to SMT-LIB and querying cvc5) | `e4f8b0cade774a6d0e766fa51736ac3e0a61f3af` |
 | `duper` | `duper-only` | `57b04df805a28fa985cc414de5d1e43c728865fc` |
 | `lean-smt` | `smt-only` | `ecd10eb07e1c4bcc693c114882a20b7b0e0ff396` |
@@ -283,19 +288,40 @@ branch fixes its solver configuration in its own harness, because lean-smt takes
 it as tactic syntax rather than as an option, so `SMT_TIMEOUT` and `SMT_MONO`
 must be left at 5 and `true` or the run refuses to start.
 
-For Velvet and Cashmere the lean-smt lane applies a recorded patch from
-[`patches`](patches) that adds the dependency to the pinned revision, then
-verifies that resolving it moved nothing else.
+Velvet and Cashmere use one corpus revision for every lane and two trees per
+corpus: Crush's tree (the Crush modes and `grind`) and a baselines tree (lean-auto,
+Duper, lean-smt and LeanHammer). The baselines tree applies a recorded patch from
+[`patches`](patches) that adds `require Hammer`, whose closure brings the pinned
+lean-auto, Duper and lean-smt, then verifies that resolving it moved nothing else
+and that each backend resolved to its pinned revision.
+
+LeanHammer is upstream's last Lean 4.32 commit (`c24da67`), fetched from
+[AD1024/LeanHammer](https://github.com/AD1024/LeanHammer) and left unmodified.
+Every suite's harness switches its premise selection from the cloud server to
+LeanHammer's local Sine Qua Non selector with one `set_library_suggestions`
+command. It pins the same Duper (`ca7c5862`) and lean-smt (`e5025665`) as those
+lanes, and the corpora harness checks that they resolve to those revisions. Every
+suite runs `hammer` with `hammer.solverTimeoutDefault=5` and
+`hammer.wallclockTimeoutDefault=0`: five seconds per solver call and no cap on
+the whole call, like the other lanes. LeanHammer runs its strategies in
+parallel, so in PLean it is the one lane without `-j1`.
+
+LeanHammer's Duper strategy takes premises from Zipperposition 2.1, which
+lean-auto downloads into its build directory when a tree is built. The Linux
+release is an x86-64 binary, so the lane needs an amd64 machine: on arm64 Linux
+the download succeeds, the binary cannot run, and LeanHammer only warns and
+drops the strategy. The corpora harness checks that the file exists, not that
+it runs; the Docker image checks that it runs. On macOS lean-auto downloads the
+macOS release.
 
 ### PLean shared scaffold
 
 `run-experiments.sh` invokes `benchmark-plean-shared.py` for PLean, with no
 fallback to the legacy per-backend harness. `prepare-plean-shared.py` generates
 both build trees from P revision `9c098b4c5ad32faf2a022929b6726d2a182a9e1d`.
-The proof scaffold and VC generator are byte-identical across backends. Auto
-retains Lean 4.24.0 for compatibility; the other lanes use Lean 4.32.2. Only the
-backend dispatcher and counterexample-formatting adapters differ between the
-trees. The runner checks source hashes and saves `scaffold-audit.json` before
+The proof scaffold and VC generator are byte-identical across backends, and
+every lane, lean-auto included, runs in the Lean 4.32.2 tree. The Lean 4.24
+tree is still generated and audited against it, but measures nothing. The runner checks source hashes and saves `scaffold-audit.json` before
 measurement. All lanes consume the same generated example files.
 
 WP generation, normalization, conjunction and conditional splits, the case
@@ -381,4 +407,4 @@ status even between runs on the same host. Compare per-VC times within one run.
 
 To narrow a run before committing to a full one, `--suites` selects case
 studies. For Curated and the corpora, `CRUSH_MODES` can also drop Crush lanes;
-the shared PLean runner measures all seven lanes.
+the shared PLean runner measures all eight lanes.

@@ -304,17 +304,88 @@ commit.
 The same measurements also drive `reconstruction-over-time.svg`, which plots
 reconstructed VCs against tactic-local time over the matched cohort.
 
-Only the Curated suite's pinned revision already requires lean-smt. Cashmere, Velvet,
-and PLean get it from a recorded patch under
-[`scripts/patches`](scripts/patches), applied to a checkout of the same pinned
-revision the run measures: the patch adds `require Smt`, and for PLean also
-substitutes the backend inside `PLean/Verify/Tactic.lean` the way the `grind`
-lane's patch does. The harness then runs `lake update Smt` and aborts if any
-revision the corpus already pinned moved, so every lane measures one Mathlib
-closure. All four corpora measure one lean-smt revision, lean-smt's
-`no_mathlib` branch: its `main` branch requires Mathlib v4.33.0 while every
-corpus here pins v4.32.2. The exact commands are in the
+In Cashmere and Velvet, lean-smt runs in the baselines tree (see the fair
+comparison below), whose patch adds `require Hammer`; the harness runs
+`lake update Hammer` and aborts if any revision the corpus already pinned moved,
+so every lane measures one Mathlib closure. All four suites measure one lean-smt
+revision, lean-smt's `no_mathlib` branch: its `main` branch requires Mathlib
+v4.33.0 while every corpus here pins v4.32.2. The exact commands are in the
 [script guide](scripts/README.md#3-the-other-studies).
+
+### Fair comparison
+
+Every lane of a suite sees the same obligation with the same inputs:
+
+- **Loom and Velvet.** Loom's per-tool wrappers used to differ: `loom_crush`
+  and `loom_duper` ran Loom's abstraction simplification
+  (`simp only [loomAbstractionSimp] at *`, then `simp_all`) and passed the
+  corpus's `@[solverHint]` lemmas, `loom_auto` ran half of that inside a `try`
+  that discarded its errors and retried with z3 on `unknown`, and lean-smt,
+  `grind` and LeanHammer got neither. lean-auto and Duper also ran on older
+  corpus revisions, without helper lemmas and simp-set entries Crush's revision
+  has, and lean-auto on Lean 4.24. Now every lane measures Crush's corpus
+  revision on Lean 4.32.2, with no preprocessing by default (`PREPROCESS=none`):
+  each backend gets the VC exactly as Loom generates it, plus the same hints and
+  every local hypothesis. Loom's simplification supplies array axioms, structure
+  injectivity and definition unfolding, so with it (`PREPROCESS=loom`, the same
+  for every lane) most backends prove nearly everything and the comparison stops
+  telling backends apart. lean-auto is
+  `auto [*, hints]` querying cvc5 and trusting its verdict, as in Curated. A VC
+  the preprocessing alone closes is recorded as `preprocess` in the `message`
+  column, so it counts for every lane and never as a backend win.
+- **Solver and monomorphizer.** Crush and lean-auto spawn the `cvc5` named by
+  `CVC5_BIN`. lean-auto, lean-smt (`+mono`) and LeanHammer share lean-auto's
+  monomorphizer, and all three run it with
+  `auto.mono.ignoreNonQuasiHigherOrder` so that a term it cannot handle is
+  skipped rather than failing the query.
+- **Curated.** Every backend gets the local context and the case's premises.
+  `grind` rejects a local hypothesis named as a parameter, so its lane applies
+  [`curated-grind`](scripts/patches/curated-grind.patch.in) to pass only global
+  premises.
+- **PLean.** One shared scaffold for every backend, in one Lean 4.32.2
+  environment. Each backend call ends in `done`, so a backend that returns with
+  the goal open (LeanHammer, lean-smt after a replay gap) fails like the others
+  and the scaffold's fallback strategies still run for it.
+
+- **What a pass is.** In every suite a VC counts as proved only when Lean's
+  kernel accepts the proof. Curated and PLean compile each obligation as a real
+  declaration, so the kernel checks it when it is added; PLean also fails an
+  obligation whose proof contains `sorry` or a metavariable. The corpora harness
+  rolls each VC back and closes it with `sorry`, so that later VCs of the same
+  method are unaffected; it therefore runs the kernel on the proof a backend
+  left before the rollback, and a backend that returns with no goal but a proof
+  the kernel rejects, or with a metavariable left in it, fails that VC
+  (category `kernel`). The check is outside the measured time, as the kernel's
+  check of a declaration is outside a tactic's. Each pass is preceded in the log
+  by a `CORPUS_AXIOMS` line with the axioms the proof rests on: a kernel-checked
+  lane shows only `propext`, `Classical.choice` and `Quot.sound`, and a lane
+  that trusts its solver shows what it trusted (`Crush.crushSorry`, `sorryAx`
+  for lean-auto).
+
+Each failure records the backend's full error. `benchmark-report.py`
+classifies it with one vocabulary for every lane (`scripts/failure_reasons.py`)
+into `failures.tsv` (per VC), `failure-reasons.tsv` (counts), and
+`head-to-head-reasons.tsv` (for each VC exactly one of a baseline and Crush
+proves: who, how the winner closed it, and why the other failed).
+`run-experiments.sh` summarizes these in `why-crush.md`.
+
+### LeanHammer
+
+The `hammer` lane runs [LeanHammer](https://cmu-l3.github.io/lean-hammer/) at
+upstream's last Lean 4.32 commit (`c24da67`), unmodified. The harness switches
+its premise selection to the local Sine Qua Non selector, so no goal is sent to
+the cloud server. It pins the same Duper and lean-smt revisions as those lanes.
+Curated applies a recorded patch to `main`; Cashmere and Velvet get it from a
+recorded patch, applied and checked like lean-smt's; PLean imports it into the
+shared modern scaffold. LeanHammer
+registers no simp, `grind` or Aesop attributes, and Crush's and `grind`'s
+library-suggestion hooks are off by default, so the import leaves the other
+PLean lanes unchanged. `hammer` uses the local context itself, gets five seconds
+per solver call, and has no cap on the whole call. It runs in its default
+parallel mode, racing its strategies as tasks. PLean gives every other lane one
+task worker (`-j1`), but LeanHammer keeps Lean's default worker count there, as
+in Curated and the corpora: with one worker, the thread waiting for the race
+holds the only slot and the strategies never start.
 
 ### lean-smt
 
