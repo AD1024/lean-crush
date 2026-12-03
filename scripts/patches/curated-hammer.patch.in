@@ -1,0 +1,82 @@
+diff --git a/Curated/Harness.lean b/Curated/Harness.lean
+index add377f..b346cc0 100644
+--- a/Curated/Harness.lean
++++ b/Curated/Harness.lean
+@@ -1,27 +1,30 @@
+-import Lean
++import Hammer
+ 
+ /-!
+-# Case harness
++# LeanHammer lane
+ 
+-Every case closes its goal with `benchmark_tactic`. That one tactic is the
+-seam: a driver measuring a particular backend regenerates the case with its own
+-import at the top and binds `benchmark_tactic` to call that backend directly.
+-The goal text is never rewritten, so every backend sees exactly the same
+-obligation with exactly the same premises.
+-
+-Bound here to `grind`, which needs nothing beyond Lean itself. That makes the
+-suite runnable straight from a checkout, and makes the default lane one of the
+-baselines rather than a placeholder.
++Binds `benchmark_tactic` to LeanHammer's `hammer`, which always uses the local
++context, plus any global premises the case names. Premise selection is
++LeanHammer's local Sine Qua Non selector rather than its cloud default, so no
++goal leaves the machine. The driver sets the solver and wallclock limits.
+ -/
+ 
++set_library_suggestions open Lean.LibrarySuggestions in sineQuaNonSelector.intersperse currentFile
++
+ open Lean Elab Tactic
+ 
+-private def runBenchmarkGrind (premises : TSyntaxArray `term) : TacticM Unit := do
+-  let params : TSyntaxArray `Lean.Parser.Tactic.grindParam ←
+-    premises.mapM fun premise => do
+-      let premise : TSyntax `term := ⟨premise⟩
+-      `(Lean.Parser.Tactic.grindParam| $(premise):term)
+-  let tactic ← `(tactic| grind [$params,*])
++/-- `hammer [...]` accepts only global constants, and already uses the local
++context, so names of local hypotheses are dropped rather than passed twice. -/
++private def globalPremises (premises : TSyntaxArray `term) : TacticM (TSyntaxArray `term) :=
++  withMainContext do
++    let lctx ← getLCtx
++    return premises.filter fun premise =>
++      !(premise.raw.isIdent && (lctx.findFromUserName? premise.raw.getId).isSome)
++
++private def runBenchmarkHammer (premises : TSyntaxArray `term) : TacticM Unit := do
++  let premises ← globalPremises premises
++  let tactic ←
++    if premises.isEmpty then `(tactic| hammer) else `(tactic| hammer [$premises,*])
+   let start ← IO.monoMsNow
+   try
+     evalTactic tactic
+@@ -34,5 +37,5 @@ syntax "benchmark_tactic" : tactic
+ syntax "benchmark_tactic" "[" term,* "]" : tactic
+ 
+ elab_rules : tactic
+-  | `(tactic| benchmark_tactic) => runBenchmarkGrind #[]
+-  | `(tactic| benchmark_tactic [$premises,*]) => runBenchmarkGrind premises
++  | `(tactic| benchmark_tactic) => runBenchmarkHammer #[]
++  | `(tactic| benchmark_tactic [$premises,*]) => runBenchmarkHammer premises
+diff --git a/lakefile.toml b/lakefile.toml
+index 67b1c4c..2cfd02b 100644
+--- a/lakefile.toml
++++ b/lakefile.toml
+@@ -1,12 +1,11 @@
+ name = "Curated"
+ defaultTargets = ["Curated"]
+ 
+-# The base branch carries the cases and needs nothing but Lean itself, because
+-# the tactic it binds -- `grind` -- is part of core. Each backend lives on its
+-# own branch, which adds exactly the dependency that backend needs and rebinds
+-# `benchmark_tactic` to call it. Nothing here mediates that call.
++# LeanHammer, added by the benchmark harness at a pinned upstream revision.
++[[require]]
++name = "Hammer"
++git = "@HAMMER_REPO_URL@"
++rev = "@HAMMER_REV@"
+ 
+-# Only the root module is a default target, so `lake build` compiles the
+-# harness without elaborating any case. A case runs when a driver names it.
+ [[lean_lib]]
+ name = "Curated"

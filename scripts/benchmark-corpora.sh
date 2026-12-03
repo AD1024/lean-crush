@@ -15,26 +15,18 @@ LOOM_REPO_URL="${LOOM_REPO_URL:-https://github.com/AD1024/loom.git}"
 VELVET_REPO_URL="${VELVET_REPO_URL:-https://github.com/AD1024/velvet.git}"
 BENCHMARK_SOURCE_CACHE="${BENCHMARK_SOURCE_CACHE:-$CRUSH_ROOT/BenchmarkResults/sources}"
 
-LOOM_AUTO_TREE="${LOOM_AUTO_TREE:-}"
 LOOM_CRUSH_TREE="${LOOM_CRUSH_TREE:-}"
-LOOM_DUPER_TREE="${LOOM_DUPER_TREE:-}"
-VELVET_AUTO_TREE="${VELVET_AUTO_TREE:-}"
 VELVET_CRUSH_TREE="${VELVET_CRUSH_TREE:-}"
-VELVET_DUPER_TREE="${VELVET_DUPER_TREE:-}"
-LOOM_SMT_TREE="${LOOM_SMT_TREE:-}"
-VELVET_SMT_TREE="${VELVET_SMT_TREE:-}"
+# Every non-Crush backend shares one tree per corpus: Crush's revision plus the
+# LeanHammer patch, which brings the pinned lean-auto, Duper and lean-smt.
+LOOM_BASELINES_TREE="${LOOM_BASELINES_TREE:-}"
+VELVET_BASELINES_TREE="${VELVET_BASELINES_TREE:-}"
 
 CURATED_PROFILES="${CURATED_PROFILES:-}"
-LOOM_AUTO_REF="${LOOM_AUTO_REF:-78928abc9054b31d0bea85985496490baae95244}"
+# Every lane measures this one revision of each corpus, so all see the same
+# VCs, helper lemmas, simp set and hints; only the backend differs.
 LOOM_CRUSH_REF="${LOOM_CRUSH_REF:-ec16b95ff8bbd047248de031cabd3160847e4b1b}"
-LOOM_DUPER_REF="${LOOM_DUPER_REF:-616f9cd8db660dcd74a1c92b0d19bb50420e1c59}"
-VELVET_AUTO_REF="${VELVET_AUTO_REF:-d254391d5e84546f96576e5b67dfb6bafe9fc301}"
 VELVET_CRUSH_REF="${VELVET_CRUSH_REF:-e90d79341bb8ef510ec868623e74cfe98feaa4e8}"
-VELVET_DUPER_REF="${VELVET_DUPER_REF:-5a1180338958908323a921255a8d158cf1f26c95}"
-# The lean-smt lane measures the Crush revision of each corpus so both see
-# byte-identical verification conditions; only the backend tactic differs.
-LOOM_SMT_REF="${LOOM_SMT_REF:-$LOOM_CRUSH_REF}"
-VELVET_SMT_REF="${VELVET_SMT_REF:-$VELVET_CRUSH_REF}"
 
 REPEATS="${REPEATS:-1}"
 TIMEOUT="${TIMEOUT:-5}"
@@ -47,12 +39,26 @@ CRUSH_TRACE_REPLAY="${CRUSH_TRACE_REPLAY:-false}"
 MAX_HEARTBEATS="${MAX_HEARTBEATS:-1000000}"
 MAX_RECURSION_DEPTH="${MAX_RECURSION_DEPTH:-1000000}"
 GRIND_SPLITS="${GRIND_SPLITS:-20}"
+# Preprocessing every lane gets before its backend: `none` (default) gives each
+# backend the VC as Loom generates it; `loom` first runs Loom's abstraction
+# simplification, whose simp set supplies array axioms, structure injectivity
+# and unfolding that would otherwise be credited to a backend.
+PREPROCESS="${PREPROCESS:-none}"
 SMT_REPO_URL="${SMT_REPO_URL:-https://github.com/ufmg-smite/lean-smt.git}"
 SMT_REV="${SMT_REV:-e50256657e5d213241005bcf353f28d13f3e6ea7}"
 SMT_TIMEOUT="${SMT_TIMEOUT:-$TIMEOUT}"
 SMT_MONO="${SMT_MONO:-true}"
-# Where the lean-smt trees live. A corpus lean-smt lane needs the corpus
-# Mathlib build plus lean-smt's, so the trees are worth keeping between
+# LeanHammer at upstream's last Lean 4.32 commit, unmodified; the generated
+# prelude selects its premises locally. It pins the same Duper and lean-smt
+# revisions as those lanes; `patched_pins` checks that they resolve so.
+HAMMER_REPO_URL="${HAMMER_REPO_URL:-https://github.com/AD1024/LeanHammer.git}"
+HAMMER_REV="${HAMMER_REV:-c24da67b4e91bc71068160d1a4b64299caa71dfb}"
+DUPER_REV="${DUPER_REV:-ca7c5862bee2e62e019e6a1b70ce95612b6b6365}"
+AUTO_REV="${AUTO_REV:-1175ff6b958ad9513fe4830f9fca11ebe59eb78d}"
+CVC5_BINDINGS_REV="${CVC5_BINDINGS_REV:-a3ffc29af30f97e41e32356f21296d0a3e0f7c04}"
+HAMMER_LANE="hammer"
+# Where the lean-smt and LeanHammer trees live. Each needs the corpus
+# Mathlib build plus its backend's, so the trees are worth keeping between
 # runs: each is created from the pinned revision on first use and reused
 # afterwards. Unset means temporary worktrees, rebuilt every run.
 SMT_TREE_ROOT="${SMT_TREE_ROOT:-}"
@@ -66,9 +72,11 @@ RUN_DUPER="${RUN_DUPER:-true}"
 RUN_GRIND="${RUN_GRIND:-true}"
 # Only the pinned Curated tree requires lean-smt already. Loom, Cashmere,
 # and Velvet do not, so this lane adds the dependency to the corpus it
-# measures (see `provision_smt_tree`). Off by default because that mutates
+# measures (see `provision_patched_tree`). Off by default because that mutates
 # the tree's lakefile and manifest.
 RUN_SMT="${RUN_SMT:-false}"
+# LeanHammer is added the same way, so it is off by default too.
+RUN_HAMMER="${RUN_HAMMER:-false}"
 RUN_CURATED="${RUN_CURATED:-true}"
 RUN_LOOM="${RUN_LOOM:-true}"
 RUN_CASHMERE="${RUN_CASHMERE:-true}"
@@ -113,6 +121,10 @@ is_crush_lane() {
 
 is_smt_lane() {
   [[ "$1" == "$SMT_LANE" ]]
+}
+
+is_hammer_lane() {
+  [[ "$1" == "$HAMMER_LANE" ]]
 }
 
 smt_config="(timeout := $SMT_TIMEOUT)"
@@ -179,6 +191,9 @@ Z3_BIN="$(find_solver z3 "${Z3_BIN:-}")" ||
   die "z3 not found; set Z3_BIN to an executable"
 CVC5_BIN="$(find_solver cvc5 "${CVC5_BIN:-}")" ||
   die "cvc5 not found; set CVC5_BIN to an executable"
+# Crush and lean-auto spawn `cvc5` by name; make it this one.
+PATH="$(cd "$(dirname "$CVC5_BIN")" && pwd):$PATH"
+export PATH
 
 check_repo() {
   local repo="$1"
@@ -316,44 +331,59 @@ prepare_tree() {
   fi
 }
 
-# The pinned Loom and Velvet revisions predate lean-smt, so the lane has to add
-# the dependency to the corpus it measures. The edit is a recorded patch under
-# scripts/patches, applied the same way as the PLean grind backend, so a run is
-# reproducible from the pinned revision alone. It touches only the root lakefile:
-# `lake update Smt` then resolves the new require by name and leaves every
-# revision the corpus already pinned exactly where it was, which
-# `assert_smt_update_kept_pins` verifies rather than assumes. Measuring against
-# a re-resolved Mathlib would make this lane incomparable to the others.
-smt_patch_marker='require Smt from git'
+# The pinned corpus revisions do not depend on the baseline backends, so their
+# tree gets them from a recorded patch under scripts/patches that adds
+# `require Hammer`; LeanHammer brings the pinned lean-auto, Duper and lean-smt.
+# The patch touches only the root lakefile: `lake update Hammer` then resolves
+# the new require by name and leaves every revision the corpus already pinned
+# where it was, which `assert_update_kept_pins` verifies rather than assumes.
+is_patched_kind() {
+  [[ "$1" == baselines ]]
+}
 
-apply_smt_patch() {
+patched_package() {
+  printf 'Hammer\n'
+}
+
+patched_require() {
+  printf 'require Hammer from git "%s" @ "%s"\n' "$HAMMER_REPO_URL" "$HAMMER_REV"
+}
+
+# Revisions the baselines tree must resolve to: the backends every suite pins.
+patched_pins() {
+  printf 'Hammer=%s Duper=%s Smt=%s auto=%s cvc5=%s\n' \
+    "$HAMMER_REV" "$DUPER_REV" "$SMT_REV" "$AUTO_REV" "$CVC5_BINDINGS_REV"
+}
+
+apply_backend_patch() {
   local label="$1"
   local tree="$2"
   local patch_name="$3"
   local patch_file="$TMP_ROOT/$patch_name.patch"
 
   sed -e "s|@SMT_REPO_URL@|$SMT_REPO_URL|g" -e "s|@SMT_REV@|$SMT_REV|g" \
+    -e "s|@HAMMER_REPO_URL@|$HAMMER_REPO_URL|g" -e "s|@HAMMER_REV@|$HAMMER_REV|g" \
     "$SCRIPT_DIR/patches/$patch_name.patch.in" > "$patch_file"
   if ! patch -d "$tree" -p1 --forward --batch < "$patch_file"; then
-    die "failed to apply the pinned lean-smt patch to $label"
+    die "failed to apply the pinned $patch_name patch to $label"
   fi
 }
 
-validate_smt_tree() {
-  local label="$1"
-  local tree="$2"
+validate_patched_tree() {
+  local kind="$1"
+  local label="$2"
+  local tree="$3"
 
-  grep -Fq "$smt_patch_marker \"$SMT_REPO_URL\" @ \"$SMT_REV\"" \
-      "$tree/lakefile.lean" ||
-    die "$label is not patched for lean-smt $SMT_REV"
+  grep -Fq "$(patched_require "$kind")" "$tree/lakefile.lean" ||
+    die "$label is not patched for $(patched_package "$kind") at its pinned revision; delete the kept tree to rebuild it"
 }
 
-assert_smt_update_kept_pins() {
+assert_update_kept_pins() {
   local before="$1"
   local after="$2"
-  local rev="$3"
+  shift 2
 
-  if ! python3 - "$before" "$after" "$rev" <<'PYTHON'
+  if ! python3 - "$before" "$after" "$@" <<'PYTHON'
 import json
 import sys
 
@@ -367,64 +397,71 @@ def pins(path):
     }
 
 
-before, after, expected = pins(sys.argv[1]), pins(sys.argv[2]), sys.argv[3]
+before, after = pins(sys.argv[1]), pins(sys.argv[2])
 moved = sorted(name for name, rev in before.items() if after.get(name) != rev)
 for name in moved:
     print(
         f"error: {name} moved from {before[name]} to {after.get(name)}",
         file=sys.stderr,
     )
-if after.get("Smt") != expected:
-    print(
-        f"error: Smt resolved to {after.get('Smt')}, expected {expected}",
-        file=sys.stderr,
-    )
-    moved.append("Smt")
+for expected in sys.argv[3:]:
+    name, rev = expected.split("=", 1)
+    if after.get(name) != rev:
+        print(
+            f"error: {name} resolved to {after.get(name)}, expected {rev}",
+            file=sys.stderr,
+        )
+        moved.append(name)
 raise SystemExit(1 if moved else 0)
 PYTHON
   then
-    die "lean-smt resolution disturbed the pinned dependency graph"
+    die "dependency resolution disturbed the pinned dependency graph"
   fi
 }
 
-provision_smt_tree() {
-  local label="$1"
-  local tree="$2"
-  local patch_name="$3"
+provision_patched_tree() {
+  local kind="$1"
+  local label="$2"
+  local tree="$3"
+  local patch_name="$4"
   local manifest="$tree/lake-manifest.json"
   local before="$TMP_ROOT/manifest-before-$label.json"
+  local package
+  package="$(patched_package "$kind")"
 
-  if grep -Fq "$smt_patch_marker" "$tree/lakefile.lean"; then
+  if grep -Fq "require $package from git" "$tree/lakefile.lean"; then
     printf 'Reusing the patched %s tree\n' "$label"
-    validate_smt_tree "$label" "$tree"
+    validate_patched_tree "$kind" "$label" "$tree"
     return
   fi
-  apply_smt_patch "$label" "$tree" "$patch_name"
-  validate_smt_tree "$label" "$tree"
+  apply_backend_patch "$label" "$tree" "$patch_name"
+  validate_patched_tree "$kind" "$label" "$tree"
   cp "$manifest" "$before" || die "$label has no lake manifest to compare"
-  printf 'Resolving lean-smt for %s\n' "$label"
-  if ! (cd "$tree" && lake update Smt) \
-      > "$OUT_DIR/smt-update-$label.log" 2>&1; then
-    tail -n 80 "$OUT_DIR/smt-update-$label.log" >&2
-    die "failed to resolve lean-smt for $label"
+  printf 'Resolving %s for %s\n' "$package" "$label"
+  if ! (cd "$tree" && lake update "$package") \
+      > "$OUT_DIR/$kind-update-$label.log" 2>&1; then
+    tail -n 80 "$OUT_DIR/$kind-update-$label.log" >&2
+    die "failed to resolve $package for $label"
   fi
-  assert_smt_update_kept_pins "$before" "$manifest" "$SMT_REV"
+  # Word splitting is intended: one NAME=REV argument per pin.
+  # shellcheck disable=SC2046
+  assert_update_kept_pins "$before" "$manifest" $(patched_pins "$kind")
 }
 
-# A lean-smt tree is expensive enough to keep between runs, so SMT_TREE_ROOT
-# names a directory the harness does not clean up. Sets RESOLVED_SMT_TREE.
-RESOLVED_SMT_TREE=""
-resolve_smt_tree() {
+# A patched tree is expensive enough to keep between runs, so SMT_TREE_ROOT
+# names a directory the harness does not clean up. Sets RESOLVED_PATCHED_TREE.
+RESOLVED_PATCHED_TREE=""
+resolve_patched_tree() {
   local configured="$1"
   local repo="$2"
   local ref="$3"
   local name="$4"
   local path
 
-  RESOLVED_SMT_TREE=""
+  RESOLVED_PATCHED_TREE=""
   if [[ -n "$configured" ]]; then
     [[ -d "$configured" ]] || die "$name tree not found at $configured"
-    RESOLVED_SMT_TREE="$(cd "$configured" && pwd)"
+    RESOLVED_PATCHED_TREE="$(cd "$configured" && pwd)"
     return
   fi
   if [[ -n "$SMT_TREE_ROOT" ]]; then
@@ -437,18 +474,18 @@ resolve_smt_tree() {
     if is_true "$RECLAIM_BUILD_TREES"; then
       WORKTREES+=("$repo|$path")
     fi
-    RESOLVED_SMT_TREE="$path"
+    RESOLVED_PATCHED_TREE="$path"
     return
   fi
   add_worktree "$repo" "$ref" "$name"
-  RESOLVED_SMT_TREE="$ADDED_WORKTREE"
+  RESOLVED_PATCHED_TREE="$ADDED_WORKTREE"
 }
 
-# lean-cvc5 precompiles its bindings, so the tactic reaches cvc5 through FFI.
-# `lake env lean` does not load a dependency's shared library on its own, and
-# the missing extern only surfaces when the tactic first calls it -- which
-# would look like a solver failure instead of a setup error.
-smt_dynlib_path() {
+# lean-cvc5 precompiles its bindings, so lean-smt (alone or inside LeanHammer)
+# reaches cvc5 through FFI. `lake env lean` does not load a dependency's shared
+# library on its own, and the missing extern only surfaces when the tactic first
+# calls it -- which would look like a solver failure instead of a setup error.
+cvc5_dynlib_path() {
   local tree="$1"
   local candidate
   for candidate in \
@@ -468,13 +505,14 @@ record_metadata() {
   local ref="$3"
   local tree="$4"
   local commit toolchain crush_commit crush_dirty duper_commit trust reconstruct
-  local smt_commit
+  local smt_commit hammer_commit
   commit="$(git -C "$tree" rev-parse HEAD)"
   toolchain="$(tr -d '\r\n' < "$tree/lean-toolchain")"
   crush_commit="-"
   crush_dirty="false"
   duper_commit="-"
   smt_commit="-"
+  hammer_commit="-"
   if is_crush_lane "$backend"; then
     crush_commit="$(git -C "$CRUSH_ROOT" rev-parse HEAD)"
     if [[ -n "$(git -C "$CRUSH_ROOT" status --porcelain -- \
@@ -488,15 +526,123 @@ record_metadata() {
   if is_smt_lane "$backend"; then
     smt_commit="$(git -C "$tree/.lake/packages/Smt" rev-parse HEAD)"
   fi
+  if is_hammer_lane "$backend"; then
+    hammer_commit="$(git -C "$tree/.lake/packages/Hammer" rev-parse HEAD)"
+  fi
   trust="$(crush_lane_trust "$backend")"
   reconstruct="$(crush_lane_reconstruct "$backend")"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$suite" "$backend" "$ref" "$commit" "$toolchain" "$SOLVER" "$TIMEOUT" \
     "$DUPER_TIMEOUT" "$MAX_HEARTBEATS" "$MAX_RECURSION_DEPTH" "$trust" \
     "$reconstruct" "$crush_commit" "$duper_commit" "$crush_dirty" "$tree" \
     "$CRUSH_PROFILE" "$CRUSH_TRACE_REPLAY" "$smt_commit" "$SMT_TIMEOUT" \
-    "$SMT_MONO" \
+    "$SMT_MONO" "$hammer_commit" "$PREPROCESS" \
     >> "$METADATA"
+}
+
+# Every lane gets the same preprocessing and the same premises, so a VC one
+# backend proves and another does not reflects the backends, not the harness.
+# Loom's per-tool wrappers used to differ here: `loom_crush` and `loom_duper`
+# ran Loom's abstraction simplification and passed the `@[solverHint]` lemmas,
+# `loom_auto` ran half of that inside a `try` that discarded its errors, and
+# lean-smt, `grind` and LeanHammer got neither. The harness now runs the
+# preprocessing itself (PREPROCESS), then calls each backend directly with the
+# hints and every local hypothesis.
+
+# Fills the @NAME@ placeholders of a literal Lean template on stdin.
+emit_lean() {
+  sed -e "s|@SOLVER@|$SOLVER|g" -e "s|@TIMEOUT@|$TIMEOUT|g" \
+    -e "s|@DUPER_TIMEOUT@|$DUPER_TIMEOUT|g" -e "s|@GRIND_SPLITS@|$GRIND_SPLITS|g" \
+    -e "s|@SMT_CONFIG@|$smt_config|g" -e "s|@MAX_HEARTBEATS@|$MAX_HEARTBEATS|g" \
+    -e "s|@CRUSH_PROFILE@|$CRUSH_PROFILE|g" -e "s|@CRUSH_TRACE_INST@|$CRUSH_TRACE_INST|g" \
+    -e "s|@CRUSH_TRACE_REPLAY@|$CRUSH_TRACE_REPLAY|g" \
+    -e "s|@TRUST@|${trust:-}|g" -e "s|@RECONSTRUCT@|${reconstruct:-}|g" \
+    -e "s|@REPLAY_FALLBACK@|${replay_fallback:-true}|g"
+}
+
+write_common_prelude() {
+  local output="$1"
+
+  emit_lean >> "$output" <<'LEAN'
+
+private def corpusBenchMaxHeartbeats : Nat := @MAX_HEARTBEATS@ * 1000
+
+open Lean Elab Tactic Meta
+
+/-- The corpus's `@[solverHint]` lemmas. Every backend receives the same ones. -/
+private def corpusBenchHints : TacticM (Array Name) := do
+  return solverHints.getState (← getEnv)
+
+private def corpusBenchIntros : TacticM Unit := do
+  let (_, goal) ← (← getMainGoal).intros
+  replaceMainGoal [goal]
+
+/-- Every message logged so far. Elaboration snapshots move messages from the
+unreported to the reported part of the log, so both are read. -/
+private def corpusBenchLog : TacticM (Array Message) := do
+  return (← Core.getMessageLog).reportedPlusUnreported.toArray
+
+/-- The axioms `e` rests on, through every constant it mentions. -/
+private def corpusBenchAxioms (e : Expr) : CoreM (Array Name) := do
+  let mut axioms : NameSet := {}
+  for constant in e.getUsedConstants do
+    for ax in ← collectAxioms constant do
+      axioms := axioms.insert ax
+  return axioms.toList.toArray.qsort Name.lt
+
+/-- A backend that returns with no goal left has proved the VC only if the kernel accepts
+the proof it left. The harness rolls the state back and closes every VC with `sorry`
+afterwards, so nothing else would look at that proof. Throws when the proof has a
+metavariable or the kernel rejects it as a proof of the goal; returns the axioms it rests
+on, which a lane that trusts its solver shows here. -/
+private def corpusBenchCheckProof (goal : MVarId) : TacticM (Array Name) := goal.withContext do
+  -- A universe level left open is checked at zero.
+  let closeLevels (e : Expr) : Expr :=
+    e.replaceLevel fun level => if level.isMVar then some Level.zero else none
+  let proof := closeLevels (← instantiateMVars (mkMVar goal))
+  let type := closeLevels (← instantiateMVars (← goal.getType))
+  if proof.hasExprMVar then
+    throwError "kernel check: the backend left a metavariable in its proof"
+  let env ← getEnv
+  let lctx ← getLCtx
+  let level ← match Kernel.check env lctx type with
+    | .ok sort =>
+      let .sort level := sort.consumeMData
+        | throwError "kernel check: the goal is not a type"
+      pure level
+    | .error ex =>
+      throwError "kernel check: the kernel rejects the goal: {ex.toMessageData (← getOptions)}"
+  match Kernel.check env lctx (mkApp2 (mkConst ``id [level]) type proof) with
+  | .ok _ => corpusBenchAxioms proof
+  | .error ex =>
+    throwError "kernel check: the kernel rejects the backend's proof: \
+      {ex.toMessageData (← getOptions)}"
+
+/-- An abort carries no message of its own; report the errors logged before it. -/
+private def corpusBenchFailureText (ex : Exception) (logBefore : Nat) : TacticM String := do
+  if ex matches .internal .. then
+    let log ← corpusBenchLog
+    let errors ← ((log.extract logBefore log.size).filter (·.severity == .error)).mapM
+      (·.data.toString)
+    unless errors.isEmpty do
+      return String.intercalate " | " errors.toList
+  ex.toMessageData.toString
+LEAN
+
+  if [[ "$PREPROCESS" == loom ]]; then
+    cat >> "$output" <<'LEAN'
+
+/-- Loom's abstraction simplification, run before every backend. -/
+private def corpusBenchPreprocess : TacticM Unit := do
+  evalTactic (← `(tactic| try simp only [loomAbstractionSimp] at *))
+  evalTactic (← `(tactic| try solve | simp_all only [loomAbstractionSimp]))
+LEAN
+  else
+    cat >> "$output" <<'LEAN'
+
+private def corpusBenchPreprocess : TacticM Unit := pure ()
+LEAN
+  fi
 }
 
 # lean-smt replays cvc5's Alethe certificate in Lean. An Alethe rule it cannot
@@ -507,10 +653,7 @@ record_metadata() {
 write_smt_backend() {
   local output="$1"
 
-  printf 'import Smt\n' >> "$output"
-  cat >> "$output" <<'LEAN'
-
-open Lean Elab Tactic Meta
+  emit_lean >> "$output" <<'LEAN'
 
 private def smtBenchSanitize (value : String) : String :=
   value.replace "\t" " " |>.replace "\n" " " |>.replace "\r" " "
@@ -544,6 +687,7 @@ private def smtBenchOutcome (message : String) : String × String :=
   -- limit and not a replay one: no proof existed to replay.
   else if smtBenchContains text "no translator matched" ||
       smtBenchContains text "cannot translate" ||
+      smtBenchContains text "monomorphization failed" ||
       smtBenchContains text "not declared as a type" ||
       smtBenchContains text "has variable width" ||
       smtBenchContains text "invalid datatype declaration" then
@@ -560,27 +704,29 @@ private def smtBenchOutcome (message : String) : String × String :=
     ("solver-error", "-")
   else
     ("reconstruction-failed", "replay-exception")
-LEAN
-  cat >> "$output" <<LEAN
 
 private def runCorpusSmt : TacticM Unit := withMainContext do
-  let decl := toString ((<- Term.getDeclName?).getD \`anonymous)
-  let goalText := (toString (<- ppExpr (<- (<- getMainGoal).getType)))
+  let decl := toString ((← Term.getDeclName?).getD `anonymous)
+  let goalText := (toString (← ppExpr (← (← getMainGoal).getType)))
     |>.replace "\t" " "
     |>.replace "\n" " "
   let goalHash := hash goalText
-  let start <- IO.monoNanosNow
-  -- CoreM's ordinary \`try\` rethrows heartbeat exhaustion without running the
+  let hints : Array (TSyntax `Smt.Tactic.smtHintElem) ←
+    (← corpusBenchHints).mapM fun name => `(Smt.Tactic.smtHintElem| $(mkIdent name):term)
+  let start ← IO.monoNanosNow
+  -- CoreM's ordinary `try` rethrows heartbeat exhaustion without running the
   -- handler, which would drop this VC's record entirely.
-  let failure? <- tryCatchRuntimeEx
+  let failure? ← tryCatchRuntimeEx
     (do
-      evalTactic (<- \`(tactic| smt $smt_config [*]))
+      -- lean-auto's monomorphizer: skip terms it cannot handle, as for lean-auto.
+      withOptions (·.setBool `auto.mono.ignoreNonQuasiHigherOrder true) do
+        evalTactic (← `(tactic| smt @SMT_CONFIG@ [*, $hints,*]))
       pure none)
     (fun ex => pure (some ex))
-  let nanos := (<- IO.monoNanosNow) - start
+  let nanos := (← IO.monoNanosNow) - start
   match failure? with
   | none =>
-    let remaining <- getUnsolvedGoals
+    let remaining ← getUnsolvedGoals
     if remaining.isEmpty then
       IO.println (smtBenchRecord decl goalHash "alethe-reconstructed" "-" "-" nanos)
     else
@@ -589,85 +735,142 @@ private def runCorpusSmt : TacticM Unit := withMainContext do
       throwError "lean-smt did not close the goal: \
 {remaining.length} open goal(s) remain after proof replay"
   | some ex =>
-    let message <- ex.toMessageData.toString
+    let message ← ex.toMessageData.toString
     let (outcome, replay) := smtBenchOutcome message
     IO.println (smtBenchRecord decl goalHash outcome replay message nanos)
     throw ex
 
-syntax "corpus_bench_smt" : tactic
+elab "corpus_backend" : tactic => runCorpusSmt
+LEAN
+}
 
-elab_rules : tactic
-  | \`(tactic| corpus_bench_smt) => runCorpusSmt
+write_backend() {
+  local output="$1"
+  local backend="$2"
+  local trust reconstruct replay_fallback
+
+  if is_smt_lane "$backend"; then
+    write_smt_backend "$output"
+  elif is_hammer_lane "$backend"; then
+    # Five seconds per solver call, as for every lane, and no cap on the whole
+    # call, which the other lanes do not have either.
+    # Local premise selection: the cloud default would send goals off the machine.
+    emit_lean >> "$output" <<'LEAN'
+
+set_library_suggestions open Lean.LibrarySuggestions in sineQuaNonSelector.intersperse currentFile
+
+elab "corpus_bench_hammer" : tactic => withMainContext do
+  let hints : Array Term := (← corpusBenchHints).map fun name => mkIdent name
+  if hints.isEmpty then
+    evalTactic (← `(tactic| hammer))
+  else
+    evalTactic (← `(tactic| hammer [$hints,*]))
+  -- `hammer` returns with the goal open when every strategy fails.
+  unless (← getUnsolvedGoals).isEmpty do
+    throwError "LeanHammer found no proof: every strategy failed"
 
 macro "corpus_backend" : tactic =>
-  \`(tactic| corpus_bench_smt)
+  `(tactic|
+    set_option hammer.solverTimeoutDefault @TIMEOUT@ in
+    set_option hammer.wallclockTimeoutDefault 0 in
+    set_option auto.mono.ignoreNonQuasiHigherOrder true in
+    corpus_bench_hammer)
 LEAN
+  elif [[ "$backend" == "auto" ]]; then
+    # lean-auto querying cvc5 and trusting its verdict, as in the Curated lane.
+    emit_lean >> "$output" <<'LEAN'
+
+elab "corpus_backend" : tactic => withMainContext do
+  let mut hints : Array (TSyntax ``Auto.hintelem) := #[← `(Auto.hintelem| *)]
+  for name in ← corpusBenchHints do
+    hints := hints.push (← `(Auto.hintelem| $(mkIdent name):term))
+  withOptions (fun opts => opts
+      |>.setBool `auto.smt true
+      |>.set `auto.smt.solver.name "@SOLVER@"
+      |>.set `auto.smt.timeout (@TIMEOUT@ : Nat)
+      |>.setBool `auto.smt.trust true
+      |>.setBool `auto.native false
+      |>.setBool `auto.mono.ignoreNonQuasiHigherOrder true) do
+    evalTactic (← `(tactic| auto [$hints,*]))
+LEAN
+  elif is_crush_lane "$backend"; then
+    trust="$(crush_lane_trust "$backend")"
+    reconstruct="$(crush_lane_reconstruct "$backend")"
+    # Only certificate replay counts in the Alethe lane; the portfolio keeps fallbacks.
+    replay_fallback=true
+    [[ "$reconstruct" != "alethe" ]] || replay_fallback=false
+    # The call `loom_crush` made, without the preprocessing the harness runs.
+    emit_lean >> "$output" <<'LEAN'
+
+elab "corpus_bench_crush" : tactic => withMainContext do
+  let terms ← (← corpusBenchHints).mapM fun name => do
+    return ((← mkConstWithFreshMVarLevels name), s!"solverHint {name}")
+  Crush.runCrush (← getMainGoal) (Crush.Config.ofOptions (← getOptions))
+    { terms, allHyps := true, allowPremiseSelection := true }
+
+macro "corpus_backend" : tactic =>
+  `(tactic|
+    set_option crush.backend "@SOLVER@" in
+    set_option crush.timeout @TIMEOUT@ in
+    set_option crush.trust "@TRUST@" in
+    set_option crush.reconstruct "@RECONSTRUCT@" in
+    set_option crush.reconstruct.fallback @REPLAY_FALLBACK@ in
+    set_option crush.profile @CRUSH_PROFILE@ in
+    set_option crush.profile.machine true in
+    set_option trace.crush.inst @CRUSH_TRACE_INST@ in
+    set_option trace.crush.replay @CRUSH_TRACE_REPLAY@ in
+    corpus_bench_crush)
+LEAN
+  elif [[ "$backend" == "grind" ]]; then
+    emit_lean >> "$output" <<'LEAN'
+
+elab "corpus_backend" : tactic => withMainContext do
+  let params : Array (TSyntax `Lean.Parser.Tactic.grindParam) ←
+    (← corpusBenchHints).mapM fun name =>
+      `(Lean.Parser.Tactic.grindParam| $(mkIdent name):term)
+  evalTactic (← `(tactic| grind (splits := @GRIND_SPLITS@) [$params,*]))
+LEAN
+  else
+    # The call `loom_duper` made, without the preprocessing the harness runs.
+    emit_lean >> "$output" <<'LEAN'
+
+elab "corpus_bench_duper" : tactic => withMainContext do
+  let hints : Array Term := (← corpusBenchHints).map fun name => mkIdent name
+  evalTactic (← `(tactic| duper [*, $hints,*]))
+
+macro "corpus_backend" : tactic =>
+  `(tactic|
+    set_option duper.maxSaturationTime @DUPER_TIMEOUT@ in
+    corpus_bench_duper)
+LEAN
+  fi
 }
 
 write_prelude() {
   local output="$1"
   local backend="$2"
-  local trust reconstruct
 
   if is_smt_lane "$backend"; then
-    write_smt_backend "$output"
-  elif [[ "$backend" == "auto" ]]; then
-    cat >> "$output" <<EOF
-
-macro "corpus_backend" : tactic =>
-  \`(tactic|
-    set_option loom.solver "$SOLVER" in
-    set_option loom.solver.smt.timeout $TIMEOUT in
-    loom_auto)
-EOF
-  elif is_crush_lane "$backend"; then
-    trust="$(crush_lane_trust "$backend")"
-    reconstruct="$(crush_lane_reconstruct "$backend")"
-    cat >> "$output" <<EOF
-
-macro "corpus_backend" : tactic =>
-  \`(tactic|
-    set_option crush.backend "$SOLVER" in
-    set_option crush.timeout $TIMEOUT in
-    set_option crush.trust "$trust" in
-    set_option crush.reconstruct "$reconstruct" in
-    set_option crush.profile $CRUSH_PROFILE in
-    set_option crush.profile.machine true in
-    set_option trace.crush.inst $CRUSH_TRACE_INST in
-    set_option trace.crush.replay $CRUSH_TRACE_REPLAY in
-    loom_crush)
-EOF
-  elif [[ "$backend" == "grind" ]]; then
-    cat >> "$output" <<EOF
-
-macro "corpus_backend" : tactic =>
-  \`(tactic| grind (splits := $GRIND_SPLITS))
-EOF
-  else
-    cat >> "$output" <<EOF
-
-macro "corpus_backend" : tactic =>
-  \`(tactic|
-    set_option duper.maxSaturationTime $DUPER_TIMEOUT in
-    loom_duper)
-EOF
+    printf 'import Smt\n' >> "$output"
+  elif is_hammer_lane "$backend"; then
+    printf 'import Hammer\n' >> "$output"
+  elif [[ "$backend" == auto ]]; then
+    printf 'import Auto\n' >> "$output"
+  elif [[ "$backend" == duper ]]; then
+    printf 'import Duper\n' >> "$output"
   fi
-
-  cat >> "$output" <<EOF
-
-private def corpusBenchMaxHeartbeats : Nat := $MAX_HEARTBEATS * 1000
-EOF
+  write_common_prelude "$output"
+  write_backend "$output" "$backend"
 
   cat >> "$output" <<'EOF'
-
-open Lean Elab Tactic Meta
 
 private def corpusBenchContains (text needle : String) : Bool :=
   (text.splitOn needle).length > 1
 
 private def corpusBenchCategory (msg : String) : String :=
   let msg := msg.toLower
-  if corpusBenchContains msg "timed out" ||
+  if corpusBenchContains msg "kernel check:" then "kernel"
+  else if corpusBenchContains msg "timed out" ||
       corpusBenchContains msg "timeout at" ||
       corpusBenchContains msg "deterministic) timeout" ||
       corpusBenchContains msg "solver exited without a verdict" ||
@@ -687,6 +890,11 @@ private def corpusBenchCategory (msg : String) : String :=
       corpusBenchContains msg "alethe" then "reconstruction"
   else "tactic"
 
+/-- One VC: shared preprocessing, then the lane's backend, then the kernel's check of the
+proof that was left. A pass records whether preprocessing alone closed the goal
+(`preprocess`) or the backend did, after a `CORPUS_AXIOMS` line with the proof's axioms.
+The kernel's check is not part of the time: Lean runs it when a declaration is added,
+after the tactic has returned. -/
 private def runCorpusBench : TacticM Unit := do
   withMainContext do
     let goal <- getMainGoal
@@ -696,6 +904,8 @@ private def runCorpusBench : TacticM Unit := do
     let goalHash := hash goalText
     let proofName := (← Term.getDeclName?).getD `anonymous
     let saved <- saveState
+    let logBefore := (← corpusBenchLog).size
+    let closedBy ← IO.mkRef "backend"
     let start <- IO.monoMsNow
     -- CoreM's ordinary `try` deliberately rethrows heartbeat exceptions.
     -- Catch them outside the bounded reader so later VCs can still run.
@@ -704,22 +914,36 @@ private def runCorpusBench : TacticM Unit := do
         Lean.withCurrHeartbeats do
           withTheReader Core.Context
               (fun ctx => { ctx with maxHeartbeats := corpusBenchMaxHeartbeats }) do
-            evalTactic (← `(tactic| corpus_backend))
-            unless (← getUnsolvedGoals).isEmpty do
-              throwError "backend returned without closing the goal"
+            corpusBenchPreprocess
+            if (← getUnsolvedGoals).isEmpty then
+              closedBy.set "preprocess"
+            else
+              corpusBenchIntros
+              evalTactic (← `(tactic| corpus_backend))
+              unless (← getUnsolvedGoals).isEmpty do
+                throwError "backend returned without closing the goal"
         pure none)
       (fun ex => pure (some ex))
     let elapsed := (← IO.monoMsNow) - start
+    let failure? ← match failure? with
+      | some ex => pure (some ex)
+      | none =>
+        tryCatchRuntimeEx
+          (do
+            let axioms ← corpusBenchCheckProof goal
+            IO.println s!"CORPUS_AXIOMS\t{proofName}\t{goalHash}\t{", ".intercalate (axioms.toList.map toString)}"
+            pure none)
+          (fun ex => pure (some ex))
     match failure? with
     | none =>
       saved.restore
-      IO.println s!"CORPUS_BENCH\t{proofName}\t-\t{goalHash}\tpass\t-\t{elapsed}\t-\t{goalText}"
+      IO.println s!"CORPUS_BENCH\t{proofName}\t-\t{goalHash}\tpass\t-\t{elapsed}\t{← closedBy.get}\t{goalText}"
       let goal <- getMainGoal
       let proof <- mkSorry (← goal.getType) true
       goal.assign proof
       replaceMainGoal []
     | some ex =>
-      let msg := (← ex.toMessageData.toString)
+      let msg := (← corpusBenchFailureText ex logBefore)
         |>.replace "\t" " "
         |>.replace "\n" " "
       saved.restore
@@ -962,9 +1186,9 @@ run_lean_file() {
       "-DElab.async=false" "-DmaxHeartbeats=0" \
       "-DmaxRecDepth=$MAX_RECURSION_DEPTH" \
       "$generated" > "$log" 2>&1
-  elif is_smt_lane "$backend"; then
-    dynlib="$(smt_dynlib_path "$tree")" ||
-      die "cvc5 bindings are not built in $tree; lean-smt cannot load them"
+  elif is_smt_lane "$backend" || is_hammer_lane "$backend"; then
+    dynlib="$(cvc5_dynlib_path "$tree")" ||
+      die "cvc5 bindings are not built in $tree; $backend cannot load them"
     (cd "$tree" && lake env lean "-DElab.async=false" "-DmaxHeartbeats=0" \
       "-DmaxRecDepth=$MAX_RECURSION_DEPTH" "--load-dynlib=$dynlib" \
       "$generated") > "$log" 2>&1
@@ -1085,7 +1309,7 @@ write_reports() {
 
 check_repo "$CRUSH_ROOT" "lean-crush"
 if ! is_true "$RUN_AUTO" && ! is_true "$RUN_CRUSH" && ! is_true "$RUN_DUPER" &&
-    ! is_true "$RUN_GRIND" && ! is_true "$RUN_SMT"; then
+    ! is_true "$RUN_GRIND" && ! is_true "$RUN_SMT" && ! is_true "$RUN_HAMMER"; then
   die "at least one backend must be enabled"
 fi
 if is_true "$RUN_SMT" && [[ "$SOLVER" != "cvc5" ]]; then
@@ -1094,6 +1318,10 @@ fi
 case "$RESUME" in
   true|false) ;;
   *) die "RESUME must be true or false" ;;
+esac
+case "$PREPROCESS" in
+  loom|none) ;;
+  *) die "PREPROCESS must be loom or none" ;;
 esac
 
 mkdir -p "$OUT_DIR/logs"
@@ -1111,168 +1339,24 @@ if is_true "$RUN_CURATED" && [[ -n "$CURATED_REPO" ]]; then
   check_repo "$CURATED_REPO" "Curated"
 fi
 if is_true "$RUN_LOOM" || is_true "$RUN_CASHMERE"; then
-  loom_need_auto=false
-  loom_need_crush=false
-  loom_need_duper=false
-  loom_need_smt=false
-  if is_true "$RUN_AUTO" && [[ -z "$LOOM_AUTO_TREE" ]]; then
-    loom_need_auto=true
+  if [[ -z "$LOOM_REPO" ]]; then
+    LOOM_REPO="$(benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" \
+      "$LOOM_CRUSH_REF" "$BENCHMARK_SOURCE_CACHE/loom")" || die "failed to provision Loom"
+  else
+    LOOM_REPO="$(cd "$LOOM_REPO" && pwd)"
   fi
-  if (is_true "$RUN_CRUSH" || is_true "$RUN_GRIND") &&
-      [[ -z "$LOOM_CRUSH_TREE" ]]; then
-    loom_need_crush=true
-  fi
-  if is_true "$RUN_DUPER" && [[ -z "$LOOM_DUPER_TREE" ]]; then
-    loom_need_duper=true
-  fi
-  if is_true "$RUN_SMT" && [[ -z "$LOOM_SMT_TREE" ]]; then
-    loom_need_smt=true
-  fi
-  if is_true "$loom_need_auto" || is_true "$loom_need_crush" ||
-      is_true "$loom_need_duper" || is_true "$loom_need_smt"; then
-    loom_managed=false
-    if [[ -z "$LOOM_REPO" ]]; then
-      loom_managed=true
-      if is_true "$loom_need_auto"; then
-        LOOM_REPO="$(benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" \
-          "$LOOM_AUTO_REF" "$BENCHMARK_SOURCE_CACHE/loom")" ||
-          die "failed to provision Loom"
-      elif is_true "$loom_need_crush"; then
-        LOOM_REPO="$(benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" \
-          "$LOOM_CRUSH_REF" "$BENCHMARK_SOURCE_CACHE/loom")" ||
-          die "failed to provision Loom"
-      elif is_true "$loom_need_duper"; then
-        LOOM_REPO="$(benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" \
-          "$LOOM_DUPER_REF" "$BENCHMARK_SOURCE_CACHE/loom")" ||
-          die "failed to provision Loom"
-      else
-        LOOM_REPO="$(benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" \
-          "$LOOM_SMT_REF" "$BENCHMARK_SOURCE_CACHE/loom")" ||
-          die "failed to provision Loom"
-      fi
-    else
-      LOOM_REPO="$(cd "$LOOM_REPO" && pwd)"
-    fi
-    check_repo "$LOOM_REPO" "Loom"
-    if is_true "$loom_need_auto"; then
-      if is_true "$loom_managed"; then
-        benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" "$LOOM_AUTO_REF" \
-          "$LOOM_REPO" >/dev/null ||
-          die "failed to provision Loom auto revision"
-      else
-        check_ref "$LOOM_REPO" "$LOOM_AUTO_REF"
-      fi
-    fi
-    if is_true "$loom_need_crush"; then
-      if is_true "$loom_managed"; then
-        benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" "$LOOM_CRUSH_REF" \
-          "$LOOM_REPO" >/dev/null ||
-          die "failed to provision Loom Crush revision"
-      else
-        check_ref "$LOOM_REPO" "$LOOM_CRUSH_REF"
-      fi
-    fi
-    if is_true "$loom_need_duper"; then
-      if is_true "$loom_managed"; then
-        benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" "$LOOM_DUPER_REF" \
-          "$LOOM_REPO" >/dev/null ||
-          die "failed to provision Loom Duper revision"
-      else
-        check_ref "$LOOM_REPO" "$LOOM_DUPER_REF"
-      fi
-    fi
-    if is_true "$loom_need_smt"; then
-      if is_true "$loom_managed"; then
-        benchmark_ensure_repo "Loom" "$LOOM_REPO_URL" "$LOOM_SMT_REF" \
-          "$LOOM_REPO" >/dev/null ||
-          die "failed to provision Loom lean-smt revision"
-      else
-        check_ref "$LOOM_REPO" "$LOOM_SMT_REF"
-      fi
-    fi
-  fi
+  check_repo "$LOOM_REPO" "Loom"
+  check_ref "$LOOM_REPO" "$LOOM_CRUSH_REF"
 fi
 if is_true "$RUN_VELVET"; then
-  velvet_need_auto=false
-  velvet_need_crush=false
-  velvet_need_duper=false
-  velvet_need_smt=false
-  if is_true "$RUN_AUTO" && [[ -z "$VELVET_AUTO_TREE" ]]; then
-    velvet_need_auto=true
+  if [[ -z "$VELVET_REPO" ]]; then
+    VELVET_REPO="$(benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
+      "$VELVET_CRUSH_REF" "$BENCHMARK_SOURCE_CACHE/velvet")" || die "failed to provision Velvet"
+  else
+    VELVET_REPO="$(cd "$VELVET_REPO" && pwd)"
   fi
-  if (is_true "$RUN_CRUSH" || is_true "$RUN_GRIND") &&
-      [[ -z "$VELVET_CRUSH_TREE" ]]; then
-    velvet_need_crush=true
-  fi
-  if is_true "$RUN_DUPER" && [[ -z "$VELVET_DUPER_TREE" ]]; then
-    velvet_need_duper=true
-  fi
-  if is_true "$RUN_SMT" && [[ -z "$VELVET_SMT_TREE" ]]; then
-    velvet_need_smt=true
-  fi
-  if is_true "$velvet_need_auto" || is_true "$velvet_need_crush" ||
-      is_true "$velvet_need_duper" || is_true "$velvet_need_smt"; then
-    velvet_managed=false
-    if [[ -z "$VELVET_REPO" ]]; then
-      velvet_managed=true
-      if is_true "$velvet_need_auto"; then
-        VELVET_REPO="$(benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_AUTO_REF" "$BENCHMARK_SOURCE_CACHE/velvet")" ||
-          die "failed to provision Velvet"
-      elif is_true "$velvet_need_crush"; then
-        VELVET_REPO="$(benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_CRUSH_REF" "$BENCHMARK_SOURCE_CACHE/velvet")" ||
-          die "failed to provision Velvet"
-      elif is_true "$velvet_need_duper"; then
-        VELVET_REPO="$(benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_DUPER_REF" "$BENCHMARK_SOURCE_CACHE/velvet")" ||
-          die "failed to provision Velvet"
-      else
-        VELVET_REPO="$(benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_SMT_REF" "$BENCHMARK_SOURCE_CACHE/velvet")" ||
-          die "failed to provision Velvet"
-      fi
-    else
-      VELVET_REPO="$(cd "$VELVET_REPO" && pwd)"
-    fi
-    check_repo "$VELVET_REPO" "Velvet"
-    if is_true "$velvet_need_auto"; then
-      if is_true "$velvet_managed"; then
-        benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_AUTO_REF" "$VELVET_REPO" >/dev/null ||
-          die "failed to provision Velvet auto revision"
-      else
-        check_ref "$VELVET_REPO" "$VELVET_AUTO_REF"
-      fi
-    fi
-    if is_true "$velvet_need_crush"; then
-      if is_true "$velvet_managed"; then
-        benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_CRUSH_REF" "$VELVET_REPO" >/dev/null ||
-          die "failed to provision Velvet Crush revision"
-      else
-        check_ref "$VELVET_REPO" "$VELVET_CRUSH_REF"
-      fi
-    fi
-    if is_true "$velvet_need_duper"; then
-      if is_true "$velvet_managed"; then
-        benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_DUPER_REF" "$VELVET_REPO" >/dev/null ||
-          die "failed to provision Velvet Duper revision"
-      else
-        check_ref "$VELVET_REPO" "$VELVET_DUPER_REF"
-      fi
-    fi
-    if is_true "$velvet_need_smt"; then
-      if is_true "$velvet_managed"; then
-        benchmark_ensure_repo "Velvet" "$VELVET_REPO_URL" \
-          "$VELVET_SMT_REF" "$VELVET_REPO" >/dev/null ||
-          die "failed to provision Velvet lean-smt revision"
-      else
-        check_ref "$VELVET_REPO" "$VELVET_SMT_REF"
-      fi
-    fi
-  fi
+  check_repo "$VELVET_REPO" "Velvet"
+  check_ref "$VELVET_REPO" "$VELVET_CRUSH_REF"
 fi
 
 initialize_tsv() {
@@ -1290,7 +1374,7 @@ fi
 
 initialize_tsv "$RESULTS" 'suite\tbackend\tref\tcommit\ttoolchain\trepeat\tfile\tproof\tvc\tgoal_hash\tstatus\tcategory\tmilliseconds\tmessage\tgoal'
 initialize_tsv "$RUNS" 'suite\tbackend\trepeat\tfile\texit_code\twall_seconds\tvc_count\ttruncated\tmessage'
-initialize_tsv "$METADATA" 'suite\tbackend\tref\tcommit\ttoolchain\tsolver\ttimeout\tduper_timeout\tvc_max_heartbeats\tmax_rec_depth\tcrush_trust\tcrush_reconstruct\tcrush_commit\tduper_commit\tcrush_dirty\tworktree\tcrush_profile\tcrush_trace_replay\tsmt_commit\tsmt_timeout\tsmt_mono'
+initialize_tsv "$METADATA" 'suite\tbackend\tref\tcommit\ttoolchain\tsolver\ttimeout\tduper_timeout\tvc_max_heartbeats\tmax_rec_depth\tcrush_trust\tcrush_reconstruct\tcrush_commit\tduper_commit\tcrush_dirty\tworktree\tcrush_profile\tcrush_trace_replay\tsmt_commit\tsmt_timeout\tsmt_mono\thammer_commit\tpreprocess'
 initialize_tsv "$MEASUREMENTS" 'suite\tlane\trepeat\tvc_key\tstatus\tcategory\tmilliseconds\tmessage'
 initialize_tsv "$PROFILES" 'suite\tlane\trepeat\tvc_key\tdeclaration\tgoal_hash\toutcome\treplay\tdetail\ttotal_nanos\tphases\tmetrics'
 initialize_tsv "$CHECKPOINTS" 'suite\tbackend\trepeat\tfile'
@@ -1317,6 +1401,9 @@ if is_true "$RUN_CURATED"; then
     fi
     if is_true "$RUN_SMT"; then
       curated_profiles+=("smt-only")
+    fi
+    if is_true "$RUN_HAMMER"; then
+      curated_profiles+=("$HAMMER_LANE")
     fi
     if is_true "$RUN_GRIND"; then
       curated_profiles+=("grind-only")
@@ -1401,7 +1488,7 @@ run_backend_group() {
   done
   if [[ "${#pending[@]}" == 0 ]]; then
     printf 'checkpoint: all %s measurements complete; skipping build\n' "$label"
-    if [[ "$kind" == smt && -z "$configured" && -n "$SMT_TREE_ROOT" ]] &&
+    if is_patched_kind "$kind" && [[ -z "$configured" && -n "$SMT_TREE_ROOT" ]] &&
         is_true "$RECLAIM_BUILD_TREES" && ! is_true "$KEEP_WORKTREES"; then
       benchmark_release_worktree "$repo" "$SMT_TREE_ROOT/$label" ||
         die "failed to reclaim completed build tree $SMT_TREE_ROOT/$label"
@@ -1409,9 +1496,9 @@ run_backend_group() {
     return 0
   fi
 
-  if [[ "$kind" == smt ]]; then
-    resolve_smt_tree "$configured" "$repo" "$ref" "$label"
-    tree="$RESOLVED_SMT_TREE"
+  if is_patched_kind "$kind"; then
+    resolve_patched_tree "$configured" "$repo" "$ref" "$label"
+    tree="$RESOLVED_PATCHED_TREE"
   elif [[ -n "$configured" ]]; then
     tree="$(cd "$configured" && pwd)" || die "$label tree not found: $configured"
   else
@@ -1426,14 +1513,17 @@ run_backend_group() {
   else
     targets=(Velvet.Std)
   fi
-  if [[ "$kind" == smt ]]; then
-    provision_smt_tree "$label" "$tree" "$label"
-    targets+=(Smt)
+  if is_patched_kind "$kind"; then
+    provision_patched_tree "$kind" "$label" "$tree" "$family-hammer"
+    targets+=("$(patched_package "$kind")")
   fi
   prepare_tree "$label" "$tree" "${targets[@]}"
-  if [[ "$kind" == smt ]]; then
-    smt_dynlib_path "$tree" >/dev/null ||
+  if is_patched_kind "$kind"; then
+    cvc5_dynlib_path "$tree" >/dev/null ||
       die "the $label build produced no cvc5 bindings"
+    # Without its Zipperposition binary LeanHammer only warns and drops a strategy.
+    compgen -G "$tree/.lake/packages/auto/.lake/build/zipperposition*" >/dev/null ||
+      die "the $label build has no Zipperposition binary for LeanHammer"
   fi
 
   for lane in "${pending[@]}"; do
@@ -1462,36 +1552,31 @@ fi
 if is_true "$RUN_GRIND"; then
   shared_crush_lanes+=(grind)
 fi
+baseline_lanes=()
+is_true "$RUN_AUTO" && baseline_lanes+=(auto)
+is_true "$RUN_DUPER" && baseline_lanes+=(duper)
+is_true "$RUN_SMT" && baseline_lanes+=("$SMT_LANE")
+is_true "$RUN_HAMMER" && baseline_lanes+=("$HAMMER_LANE")
 
 if is_true "$RUN_LOOM" || is_true "$RUN_CASHMERE"; then
-  if is_true "$RUN_AUTO"; then
-    run_backend_group loom auto "$LOOM_REPO" "$LOOM_AUTO_REF" "$LOOM_AUTO_TREE" auto
-  fi
   if [[ "${#shared_crush_lanes[@]}" -gt 0 ]]; then
     run_backend_group loom crush "$LOOM_REPO" "$LOOM_CRUSH_REF" "$LOOM_CRUSH_TREE" \
       "${shared_crush_lanes[@]}"
   fi
-  if is_true "$RUN_DUPER"; then
-    run_backend_group loom duper "$LOOM_REPO" "$LOOM_DUPER_REF" "$LOOM_DUPER_TREE" duper
-  fi
-  if is_true "$RUN_SMT"; then
-    run_backend_group loom smt "$LOOM_REPO" "$LOOM_SMT_REF" "$LOOM_SMT_TREE" "$SMT_LANE"
+  if [[ "${#baseline_lanes[@]}" -gt 0 ]]; then
+    run_backend_group loom baselines "$LOOM_REPO" "$LOOM_CRUSH_REF" "$LOOM_BASELINES_TREE" \
+      "${baseline_lanes[@]}"
   fi
 fi
 
 if is_true "$RUN_VELVET"; then
-  if is_true "$RUN_AUTO"; then
-    run_backend_group velvet auto "$VELVET_REPO" "$VELVET_AUTO_REF" "$VELVET_AUTO_TREE" auto
-  fi
   if [[ "${#shared_crush_lanes[@]}" -gt 0 ]]; then
     run_backend_group velvet crush "$VELVET_REPO" "$VELVET_CRUSH_REF" "$VELVET_CRUSH_TREE" \
       "${shared_crush_lanes[@]}"
   fi
-  if is_true "$RUN_DUPER"; then
-    run_backend_group velvet duper "$VELVET_REPO" "$VELVET_DUPER_REF" "$VELVET_DUPER_TREE" duper
-  fi
-  if is_true "$RUN_SMT"; then
-    run_backend_group velvet smt "$VELVET_REPO" "$VELVET_SMT_REF" "$VELVET_SMT_TREE" "$SMT_LANE"
+  if [[ "${#baseline_lanes[@]}" -gt 0 ]]; then
+    run_backend_group velvet baselines "$VELVET_REPO" "$VELVET_CRUSH_REF" \
+      "$VELVET_BASELINES_TREE" "${baseline_lanes[@]}"
   fi
 fi
 write_reports

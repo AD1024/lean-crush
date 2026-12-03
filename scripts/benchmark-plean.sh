@@ -488,7 +488,12 @@ private def pleanBenchDiagnosticCategory (obligation : String) : IO String := do
 
 private def pleanBenchReportDiagnostic (obligation : String) : IO Unit := do
   let category ← pleanBenchDiagnosticCategory obligation
-  IO.println s!"PLEAN_DIAG\t{obligation}\t{category}"
+  let diag ← PLean.getDiag obligation
+  let text := (match diag.smt with
+    | some msg => msg
+    | none => diag.tac.getD "")
+    |>.replace "\t" " " |>.replace "\n" " " |>.replace "\r" " "
+  IO.println s!"PLEAN_DIAG\t{obligation}\t{category}\t{text}"
 
 EOF
   cat >> "$output" <<'EOF'

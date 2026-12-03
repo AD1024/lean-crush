@@ -21,11 +21,12 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-LANES = ['crush-portfolio', 'crush-verify', 'crush-alethe', 'auto', 'grind', 'duper', 'smt-only']
+LANES = ['crush-portfolio', 'crush-verify', 'crush-alethe', 'auto', 'grind', 'duper', 'smt-only',
+         'hammer']
 FILES = ['ClockBound', 'Consensus', 'DistributedLock', 'LockServer', 'PingPongAuto',
          'PingPongTrivial', 'RingLeader', 'ShardedKV', 'TwoPhaseCommit']
 COMMON = ['-DElab.async=false', '-DmaxHeartbeats=1000000', '-DmaxRecDepth=1000000',
-          '-Dpverify.cache=false', '-Dpverify.profile=true', '-j1']
+          '-Dpverify.cache=false', '-Dpverify.profile=true']
 MEASURE_COLS = ['suite', 'lane', 'repeat', 'vc_key', 'status', 'category', 'milliseconds', 'message']
 PROFILE_COLS = ['suite', 'lane', 'repeat', 'vc_key', 'declaration', 'goal_hash', 'outcome',
                 'replay', 'detail', 'total_nanos', 'phases', 'metrics']
@@ -39,20 +40,37 @@ def dump(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
 
 
+def threads(lane):
+    # One task worker per lane, except LeanHammer: it races its strategies as
+    # pool tasks and waits on them, which deadlocks with a single worker. It
+    # keeps Lean's default worker count, as in Curated and the corpora.
+    return [] if lane == 'hammer' else ['-j1']
+
+
 def options(lane):
     if lane.startswith('crush-'):
         trust = 'trust' if lane == 'crush-verify' else 'reconstruct'
         replay = 'alethe' if lane == 'crush-alethe' else 'auto'
         return ['-Dpverify.benchmark.backend=crush', '-Dcrush.backend=cvc5', '-Dcrush.timeout=5',
                 '-Dcrush.trust=' + trust, '-Dcrush.reconstruct=' + replay,
+                '-Dcrush.reconstruct.fallback=' + ('false' if lane == 'crush-alethe' else 'true'),
                 '-Dcrush.inst.fuel=0', '-Dcrush.profile=true', '-Dcrush.profile.machine=true']
+    # lean-auto's monomorphizer serves lean-auto, lean-smt (`+mono`) and
+    # LeanHammer alike; all three skip terms it cannot handle rather than fail.
+    mono = ['-Dauto.mono.ignoreNonQuasiHigherOrder=true']
     if lane == 'auto':
-        return ['-Dpverify.benchmark.backend=auto', '-Dloom.solver=cvc5',
-                '-Dloom.solver.smt.timeout=5', '-Dloom.solver.smt.retryOnUnknown=false',
-                '-Dauto.mono.ignoreNonQuasiHigherOrder=true']
+        # Solver, timeout and trust are fixed in the modern dispatcher.
+        return ['-Dpverify.benchmark.backend=auto', *mono]
     if lane == 'duper':
         return ['-Dpverify.benchmark.backend=duper', '-Dduper.maxSaturationTime=5']
-    return ['-Dpverify.benchmark.backend=' + ('smt' if lane == 'smt-only' else lane)]
+    if lane == 'hammer':
+        # Five seconds per solver call and no cap on the whole call, as for the
+        # other lanes; `hammer` uses the local context itself.
+        return ['-Dpverify.benchmark.backend=hammer', '-Dhammer.solverTimeoutDefault=5',
+                '-Dhammer.wallclockTimeoutDefault=0', *mono]
+    if lane == 'smt-only':
+        return ['-Dpverify.benchmark.backend=smt', *mono]
+    return ['-Dpverify.benchmark.backend=' + lane]
 
 
 def read_tsv(path):
@@ -111,10 +129,10 @@ def audit(config):
     return {'policy': 'shared-backend-only-scaffolds-v2', 'identical_source_files': equal,
             'permitted_backend_and_diagnostic_adapters': different,
             'loom_smt_source_unchanged': True, 'common_lean_options': COMMON,
-            'lanes': {lane: options(lane) for lane in LANES},
+            'lanes': {lane: threads(lane) + options(lane) for lane in LANES},
             'success_criterion': 'final PLean obligation proof contains no sorry; provenance reported separately',
             'timing': 'whole obligation tactic, including failed attempts; excludes VC-type logging',
-            'version_exception': 'Auto uses Lean 4.24.0; the other backends use Lean 4.32.2'}
+            'versions': 'every backend runs in the Lean 4.32.2 environment'}
 
 
 def prepare(config, out):
@@ -152,6 +170,7 @@ def prepare(config, out):
 
 def parse_log(text, lane, file, expected):
     times, provenance, categories, passed, types, profiles = {}, {}, {}, set(), {}, []
+    diagnostics = {}
     for line in text.splitlines():
         if '[SMT]' in line:
             for name in expected:
@@ -164,8 +183,9 @@ def parse_log(text, lane, file, expected):
             _, name, nanos, origin = line[line.index('PLEAN_BENCH\t'):].split('\t')
             provenance[name] = origin
         if 'PLEAN_DIAG\t' in line:
-            _, name, category = line[line.index('PLEAN_DIAG\t'):].split('\t')
-            categories[name] = category
+            fields = line[line.index('PLEAN_DIAG\t'):].split('\t', 3)
+            categories[fields[1]] = fields[2]
+            diagnostics[fields[1]] = fields[3].strip() if len(fields) > 3 else ''
         if 'PLEAN_VC_TYPE\t' in line:
             _, name, ty = line[line.index('PLEAN_VC_TYPE\t'):].split('\t', 2)
             types[name] = ty
@@ -182,9 +202,11 @@ def parse_log(text, lane, file, expected):
         success = name in passed
         if success != (origin in ['backend', 'scaffold']):
             raise ValueError(f'final outcome/provenance mismatch: {lane}/{name}/{origin}')
+        # A failure records the backend's diagnostic after its provenance.
+        message = origin if success or not diagnostics.get(name) else f'{origin}: {diagnostics[name]}'
         rows.append(dict(zip(MEASURE_COLS, ['plean', lane, '1', file + '|' + name,
                     'pass' if success else 'fail', '-' if success else categories.get(name, 'tactic'),
-                    f'{times[name]/1e6:.3f}', origin])))
+                    f'{times[name]/1e6:.3f}', message])))
     return {'rows': rows, 'profiles': profiles, 'vc_types': types}
 
 
@@ -226,7 +248,7 @@ def reclaim_finished_builds(config, out, root, released):
 
     checkpoints_by_variant = {}
     for variant in ['auto', 'modern']:
-        lanes = [lane for lane in LANES if (lane == 'auto') == (variant == 'auto')]
+        lanes = LANES if variant == 'modern' else []
         checkpoints_by_variant[variant] = [out / 'checkpoints' / f'{lane}-{stem}.json'
                                            for lane in lanes for stem in FILES]
     finished = {v for v, paths in checkpoints_by_variant.items() if all(p.is_file() for p in paths)}
@@ -266,7 +288,7 @@ def reclaim_finished_builds(config, out, root, released):
             released.add(variant)
 
 
-def run(config, out, reclaim_builds=None):
+def run(config, out, reclaim_builds=None, lanes=None):
     recorded = json.loads((out / 'scaffold-audit.json').read_text())
     current = audit(config)
     if any(current[k] != recorded[k] for k in current):
@@ -283,8 +305,9 @@ def run(config, out, reclaim_builds=None):
     env = dict(os.environ)
     env.pop('PLEAN_BENCH_VCS', None)
     env['PATH'] = config['solver_bin_dir'] + os.pathsep + env['PATH']
-    for lane in LANES:
-        settings = config['auto' if lane == 'auto' else 'modern']
+    lanes = lanes or LANES
+    for lane in lanes:
+        settings = config['modern']
         env['LEAN_PATH'] = settings['lean_path']
         for stem in FILES:
             checkpoint = out / 'checkpoints' / f'{lane}-{stem}.json'
@@ -294,7 +317,8 @@ def run(config, out, reclaim_builds=None):
             file = f'Examples/{stem}.lean'
             expected = {key.split('|', 1)[1] for key in keys if key.split('|', 1)[0] == file}
             command = [settings['lean'], *['--load-dynlib=' + p for p in settings.get('dynlibs', [])],
-                       *COMMON, *options(lane), str(out / 'generated' / f'{stem}.lean')]
+                       *COMMON, *threads(lane), *options(lane),
+                       str(out / 'generated' / f'{stem}.lean')]
             log = out / 'logs' / f'{lane}-{stem}.log'
             print(f'Starting {lane}/{stem} ({len(expected)} VCs)', flush=True)
             start = time.monotonic()
@@ -311,9 +335,11 @@ def run(config, out, reclaim_builds=None):
         if reclaim_builds is not None:
             reclaim_finished_builds(config, out, reclaim_builds, released)
     summary = consolidate(out)
-    if any(row['attempted'] != 192 for row in summary):
+    if any(row['attempted'] != 192 for row in summary if row['lane'] in lanes):
         raise RuntimeError('incomplete benchmark')
-    dump(out / 'completion.json', {'status': 'complete', 'summary': summary})
+    # A lane subset is complete for those lanes only; the others stay resumable.
+    status = 'complete' if lanes == LANES else 'complete for ' + ', '.join(lanes)
+    dump(out / 'completion.json', {'status': status, 'summary': summary})
     print(json.dumps(summary, indent=2), flush=True)
 
 
@@ -325,13 +351,20 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--reclaim-builds', type=Path,
                         help='release this owned setup directory\'s builds after their last lane')
+    parser.add_argument('--lanes', help='comma-separated lanes to measure, in the given order; '
+                        'default: all. --resume adds the rest later.')
     args = parser.parse_args()
+    lanes = args.lanes.split(',') if args.lanes else None
+    if lanes and (set(lanes) - set(LANES) or len(set(lanes)) != len(lanes)):
+        parser.error(f'--lanes takes distinct names from: {", ".join(LANES)}')
+    if lanes and args.reclaim_builds:
+        parser.error('--reclaim-builds needs every lane; a subset leaves builds in use')
     config = json.loads(args.config.read_text())
     out = args.out.resolve()
     if not args.resume:
         prepare(config, out)
     if not args.prepare_only:
-        run(config, out, args.reclaim_builds)
+        run(config, out, args.reclaim_builds, lanes)
 
 
 if __name__ == '__main__':

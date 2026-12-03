@@ -15,6 +15,11 @@ curated_ref_auto="${CURATED_REF_AUTO:-e4f8b0cade774a6d0e766fa51736ac3e0a61f3af}"
 curated_ref_duper="${CURATED_REF_DUPER:-57b04df805a28fa985cc414de5d1e43c728865fc}"
 curated_ref_crush="${CURATED_REF_CRUSH:-84227919d3bfdb5b6e840a5e810800b4cfa8b908}"
 curated_ref_smt="${CURATED_REF_SMT:-ecd10eb07e1c4bcc693c114882a20b7b0e0ff396}"
+# The LeanHammer and `grind` lanes are `main` plus a recorded patch under
+# scripts/patches (see `branch_patch`), so every fix lives in this repository.
+# LeanHammer is pinned upstream; the patch sets its local premise selector.
+hammer_repo_url="${HAMMER_REPO_URL:-https://github.com/AD1024/LeanHammer.git}"
+hammer_rev="${HAMMER_REV:-c24da67b4e91bc71068160d1a4b64299caa71dfb}"
 # Every branch needs its own Lake build, so keeping the trees between runs is
 # the difference between seconds and minutes of rebuilding.
 curated_trees="${CURATED_TREES:-$crush_root/BenchmarkResults/curated-trees}"
@@ -44,7 +49,7 @@ profiles_out="$out_dir/profile-events.tsv"
 checkpoints="$out_dir/checkpoints.tsv"
 logs="$out_dir/logs"
 read -r -a profiles <<< \
-  "${PROFILES:-crush-verify crush-core crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt}"
+  "${PROFILES:-crush-verify crush-core crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt hammer}"
 managed_repo=""
 
 runs_smt_lane=false
@@ -72,6 +77,12 @@ if [[ "$runs_smt_lane" == "true" ]] &&
   exit 1
 fi
 
+# Crush and lean-auto spawn `cvc5` by name; pin which one they find.
+if [[ -n "${CVC5_BIN:-}" ]]; then
+  PATH="$(cd "$(dirname "$CVC5_BIN")" && pwd):$PATH"
+  export PATH
+fi
+
 # A prepared branch is shared by all of its profiles until its last use.
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -86,7 +97,8 @@ profile_branch() {
     duper-only) printf 'duper' ;;
     auto-smt) printf 'auto' ;;
     smt-only) printf 'lean-smt' ;;
-    grind-only) printf 'main' ;;
+    hammer) printf 'hammer' ;;
+    grind-only) printf 'grind' ;;
     *) return 1 ;;
   esac
 }
@@ -98,8 +110,32 @@ branch_ref() {
     duper) printf '%s' "$curated_ref_duper" ;;
     crush) printf '%s' "$curated_ref_crush" ;;
     lean-smt) printf '%s' "$curated_ref_smt" ;;
+    hammer|grind) printf '%s' "$curated_ref_main" ;;
     *) return 1 ;;
   esac
+}
+
+# The recorded patch a branch applies on top of its revision, if any.
+#   grind:  `grind` rejects local hypotheses named as parameters, so cases
+#           naming them failed before any search; pass only global premises.
+#   hammer: bind `benchmark_tactic` to LeanHammer and require it.
+branch_patch() {
+  case "$1" in
+    grind) printf 'curated-grind' ;;
+    hammer) printf 'curated-hammer' ;;
+    *) return 1 ;;
+  esac
+}
+
+apply_branch_patch() {
+  local branch="$1" tree="$2" name
+  name="$(branch_patch "$branch")" || return 0
+  sed -e "s|@HAMMER_REPO_URL@|$hammer_repo_url|g" -e "s|@HAMMER_REV@|$hammer_rev|g" \
+    "$script_dir/patches/$name.patch.in" |
+    patch -d "$tree" -p1 --forward --batch >/dev/null || {
+      printf 'error: failed to apply %s to the %s branch\n' "$name" "$branch" >&2
+      return 1
+    }
 }
 
 needed_branches=()
@@ -191,19 +227,35 @@ fi
 mkdir -p "$curated_trees"
 curated_trees="$(cd "$curated_trees" && pwd)"
 
-# Resolved per branch below; the smt lane needs the path to lean-cvc5's
-# precompiled library and the metadata rows need the dependency revisions.
-cvc5_dynlib=""
+# Resolved per branch below; the metadata rows need the dependency revisions.
 duper_commit="-"
 smt_commit="-"
+hammer_commit="-"
 
 branch_tree() {
   printf '%s/%s' "$curated_trees" "$1"
 }
 
+# lean-smt and LeanHammer reach cvc5 through lean-cvc5's precompiled library.
+branch_cvc5_dynlib() {
+  local tree="$1" candidate
+  for candidate in \
+      "$tree/.lake/packages/cvc5/.lake/build/lib/libcvc5_cvc5.dylib" \
+      "$tree/.lake/packages/cvc5/.lake/build/lib/libcvc5_cvc5.so"; do
+    if [[ -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 provision_branch() {
   local branch="$1"
   local ref tree
+  duper_commit="-"
+  smt_commit="-"
+  hammer_commit="-"
   ref="$(branch_ref "$branch")"
   tree="$(branch_tree "$branch")"
 
@@ -233,6 +285,7 @@ provision_branch() {
     printf 'error: branch %s has no Curated/Cases\n' "$branch" >&2
     return 1
   fi
+  apply_branch_patch "$branch" "$tree" || return 1
 
   printf 'Preparing %s branch\n' "$branch"
   if ! (cd "$tree" && lake env printenv LEAN_PATH) \
@@ -264,26 +317,27 @@ provision_branch() {
   if [[ -d "$tree/.lake/packages/Smt" ]]; then
     smt_commit="$(git -C "$tree/.lake/packages/Smt" rev-parse HEAD)"
   fi
+  if [[ -d "$tree/.lake/packages/Hammer" ]]; then
+    hammer_commit="$(git -C "$tree/.lake/packages/Hammer" rev-parse HEAD)"
+  fi
 
   # lean-cvc5 sets `precompileModules`, so the `smt` tactic reaches cvc5
   # through FFI rather than by spawning a binary. A standalone `lean` process
   # does not load that library on its own, and the extern only fails when the
   # tactic first calls it, so resolve the path up front and fail before
   # measuring.
-  if [[ "$branch" == "lean-smt" ]]; then
-    for candidate in \
-        "$tree/.lake/packages/cvc5/.lake/build/lib/libcvc5_cvc5.dylib" \
-        "$tree/.lake/packages/cvc5/.lake/build/lib/libcvc5_cvc5.so"; do
-      if [[ -f "$candidate" ]]; then
-        cvc5_dynlib="$candidate"
-        break
-      fi
-    done
-    if [[ -z "$cvc5_dynlib" ]]; then
-      printf 'error: the smt-only lane needs the precompiled lean-cvc5 library, not found under %s\n' \
-        "$tree/.lake/packages/cvc5/.lake/build/lib" >&2
-      return 1
-    fi
+  # Without its Zipperposition binary LeanHammer only warns and drops a strategy.
+  if [[ "$branch" == "hammer" ]] &&
+      ! compgen -G "$tree/.lake/packages/auto/.lake/build/zipperposition*" >/dev/null; then
+    printf 'error: LeanHammer needs the Zipperposition binary lean-auto downloads, not found under %s\n' \
+      "$tree/.lake/packages/auto/.lake/build" >&2
+    return 1
+  fi
+  if [[ "$branch" == "lean-smt" || "$branch" == "hammer" ]] &&
+      ! branch_cvc5_dynlib "$tree" >/dev/null; then
+    printf 'error: the %s branch needs the precompiled lean-cvc5 library, not found under %s\n' \
+      "$branch" "$tree/.lake/packages/cvc5/.lake/build/lib" >&2
+    return 1
   fi
 }
 
@@ -304,21 +358,25 @@ classify_failure_log() {
   ' "$1"
 }
 
+# The first error in the log, with its continuation lines: a backend's own
+# explanation follows its first line, and the report classifies the whole text.
 failure_message() {
   awk '
-    {
-      line = tolower($0)
-      if (diagnostic == "" &&
-          line ~ /timed out|timeout at|deterministic\) timeout|solver exited without a verdict|heartbeat|maxsaturation|saturation time|saturation limit|translation|unsupported|higher-order|cannot translate|cannot encode/)
-        diagnostic = $0
-      if (fallback == "" && line ~ /error:/) fallback = $0
+    function starts_message(line) {
+      return line ~ /^[^ ]+:[0-9]+:[0-9]+: / ||
+             line ~ /^(BENCHMARK_MS|SMT_PROFILE|CRUSH_PROFILE|Try this)/
     }
+    starts_message($0) {
+      if (collecting) done = 1
+      collecting = !done && $0 ~ /: error/
+      if (collecting) message = $0
+      next
+    }
+    collecting { message = message " " $0 }
     END {
-      if (diagnostic != "") message = diagnostic
-      else if (fallback != "") message = fallback
-      else message = "-"
-      gsub(/\t/, " ", message)
-      print message
+      if (message == "") message = "-"
+      gsub(/[\t ]+/, " ", message)
+      print substr(message, 1, 2000)
     }
   ' "$1"
 }
@@ -339,7 +397,7 @@ initialize_tsv() {
 initialize_tsv "$results" 'profile\tcase\trun\tstatus\ttactic_ms'
 initialize_tsv "$measurements" 'suite\tlane\trepeat\tvc_key\tstatus\tcategory\tmilliseconds\tmessage'
 initialize_tsv "$profiles_out" 'suite\tlane\trepeat\tvc_key\tdeclaration\tgoal_hash\toutcome\treplay\tdetail\ttotal_nanos\tphases\tmetrics'
-initialize_tsv "$metadata" 'curated_commit\ttoolchain\tduper_commit\tduper_timeout\tsolver\ttimeout\tmax_heartbeats\tmax_rec_depth\tcrush_profile\tcrush_commit\tcrush_dirty\tcrush_root\tsmt_commit\tsmt_timeout\tsmt_mono'
+initialize_tsv "$metadata" 'curated_commit\ttoolchain\tduper_commit\tduper_timeout\tsolver\ttimeout\tmax_heartbeats\tmax_rec_depth\tcrush_profile\tcrush_commit\tcrush_dirty\tcrush_root\tsmt_commit\tsmt_timeout\tsmt_mono\thammer_commit'
 
 legacy_checkpoints=false
 if [[ "$resume" == "true" && ! -f "$checkpoints" ]]; then
@@ -366,7 +424,7 @@ if [[ -n "$(git -C "$crush_root" status --porcelain -- \
 fi
 record_branch_metadata() {
   local tree="$1"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
   "$(git -C "$tree" rev-parse HEAD)" \
   "$(tr -d '\r\n' < "$tree/lean-toolchain")" \
   "$duper_commit" \
@@ -381,7 +439,8 @@ record_branch_metadata() {
   "$crush_root" \
   "$smt_commit" \
   "$smt_timeout" \
-  "$smt_mono" >> "$metadata"
+  "$smt_mono" \
+  "$hammer_commit" >> "$metadata"
 }
 
 checkpoint_complete() {
@@ -468,10 +527,12 @@ for ((profile_index = 0; profile_index < ${#profiles[@]}; profile_index++)); do
   # Crush's lanes are one branch differing only in options.
   crush_trust=""
   crush_reconstruct=""
+  # Only certificate replay counts in the Alethe lane; the portfolio keeps fallbacks.
+  crush_replay_fallback=true
   case "$profile" in
     crush-verify) crush_trust="trust"; crush_reconstruct="auto" ;;
     crush-core) crush_trust="reconstruct"; crush_reconstruct="core" ;;
-    crush-alethe) crush_trust="reconstruct"; crush_reconstruct="alethe" ;;
+    crush-alethe) crush_trust="reconstruct"; crush_reconstruct="alethe"; crush_replay_fallback=false ;;
     crush-portfolio) crush_trust="reconstruct"; crush_reconstruct="auto" ;;
   esac
   for case_name in "${case_names[@]}"; do
@@ -499,17 +560,34 @@ for ((profile_index = 0; profile_index < ${#profiles[@]}; profile_index++)); do
       # branch only receives the options its own dependencies register. Keep
       # this strict rather than using `-Dweak.`, so a renamed option fails
       # loudly instead of silently letting a lane run unbounded.
+      # lean-auto's monomorphizer serves lean-auto, lean-smt (`+mono`) and
+      # LeanHammer alike; all three skip terms it cannot handle rather than fail.
       case "$branch" in
         duper)
           lean_args+=("-Dduper.maxSaturationTime=$duper_timeout") ;;
+        auto)
+          lean_args+=("-Dauto.mono.ignoreNonQuasiHigherOrder=true") ;;
         lean-smt)
-          lean_args+=("--load-dynlib=$cvc5_dynlib") ;;
+          lean_args+=(
+            "-Dauto.mono.ignoreNonQuasiHigherOrder=true"
+            "--load-dynlib=$(branch_cvc5_dynlib "$tree")"
+          ) ;;
+        # Five seconds per solver call, as for every lane; no cap on the whole
+        # call, which the other lanes do not have either.
+        hammer)
+          lean_args+=(
+            "-Dhammer.solverTimeoutDefault=$timeout"
+            "-Dhammer.wallclockTimeoutDefault=0"
+            "-Dauto.mono.ignoreNonQuasiHigherOrder=true"
+            "--load-dynlib=$(branch_cvc5_dynlib "$tree")"
+          ) ;;
         crush)
           lean_args+=(
             "-Dcrush.backend=$solver"
             "-Dcrush.timeout=$timeout"
             "-Dcrush.trust=$crush_trust"
             "-Dcrush.reconstruct=$crush_reconstruct"
+            "-Dcrush.reconstruct.fallback=$crush_replay_fallback"
             "-Dcrush.profile=$crush_profile"
             "-Dcrush.profile.machine=true"
           ) ;;
@@ -531,7 +609,7 @@ for ((profile_index = 0; profile_index < ${#profiles[@]}; profile_index++)); do
         "$profile" "$case_name" "$run" "$status" "$tactic_ms" >> "$results"
       if [[ "$case_name" != "00_import_only" ]]; then
         category="-"
-        message="-"
+        message="backend"
         if [[ "$status" != "pass" ]]; then
           profile_category="$(awk -F '\t' -v tag="$profile_marker" '
             {
@@ -665,6 +743,7 @@ awk -F '\t' -v repeats="$repeats" '
     reportPair("alethe", "crush-alethe", "crush-portfolio")
     reportPair("lean-smt", "smt-only", "crush-portfolio")
     reportPair("smt-alethe", "smt-only", "crush-alethe")
+    reportPair("leanhammer", "hammer", "crush-portfolio")
   }
 ' "$results"
 

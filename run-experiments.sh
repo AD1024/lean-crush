@@ -27,8 +27,8 @@ Output layout, which is what the renderer reads:
   <dir>/plean/       PLean
   <dir>/figures/     every figure and table
 
-Lanes, per suite: Auto, Duper, `grind`, lean-smt, and Crush trusted, strict
-Alethe and portfolio. Together these cover the coverage comparison, the
+Lanes, per suite: Auto, Duper, `grind`, lean-smt, LeanHammer, and Crush
+trusted, strict Alethe and portfolio. Together these cover the coverage comparison, the
 outcome breakdown, the reconstruction study, the cross-tool comparison against
 lean-smt, the phase breakdown and the replay-scaling scatter.
 
@@ -63,16 +63,20 @@ Environment:
   SOLVER           cvc5 (default). lean-smt drives cvc5 through in-process
                    bindings and cannot run under z3, so the smt lane pins it.
   TIMEOUT          per-query solver seconds (default 5)
+  PREPROCESS       preprocessing every Loom/Velvet lane gets before its backend:
+                   none (default; the VC as Loom generates it) or loom (Loom's
+                   abstraction simplification first). Every backend also gets
+                   the corpus's @[solverHint] lemmas.
   CRUSH_MODES      Crush lanes (default "verify alethe portfolio"; add "core"
                    to fill the Core column, which doubles the Crush work)
   Z3_BIN, CVC5_BIN pin solver binaries when PATH would pick the wrong one
   CURATED_TREES    where the curated suite's per-branch builds live
-  SMT_TREE_ROOT    where the lean-smt corpus worktrees live
+  SMT_TREE_ROOT    where the corpus baselines worktrees live
   PLEAN_SHARED_CONFIG  default for --plean-config. PLean uses the audited shared
                    scaffold, including lean-smt; no legacy harness fallback.
                    Its fixed settings are one repeat, 5s solver timeout,
                    1,000,000 heartbeats/recursion depth, and Crush trusted,
-                   Alethe and portfolio modes. Auto retains Lean 4.24.0.
+                   Alethe and portfolio modes. Every lane uses Lean 4.32.2.
 
 Use stable tree paths with --keep_trees to reuse builds across runs. Within a
 run, all modes sharing a build finish before it is released. Builds from
@@ -131,6 +135,7 @@ CRUSH_MODES="${CRUSH_MODES:-verify alethe portfolio}"
 MAX_HEARTBEATS="${MAX_HEARTBEATS:-1000000}"
 MAX_RECURSION_DEPTH="${MAX_RECURSION_DEPTH:-1000000}"
 DUPER_TIMEOUT="${DUPER_TIMEOUT:-5}"
+PREPROCESS="${PREPROCESS:-none}"
 REQUIRE_MATHLIB_CACHE="${REQUIRE_MATHLIB_CACHE:-false}"
 source_cache_dir="${BENCHMARK_SOURCE_CACHE:-$ROOT/BenchmarkResults/sources}"
 CURATED_TREES="${CURATED_TREES:-$ROOT/BenchmarkResults/curated-trees}"
@@ -152,6 +157,8 @@ refresh_reports() {
       --profiles "$root/$group/profile-events.tsv" \
       --out-dir "$root/$group" --require-uniform-headline
   done
+  # Why Crush proves what each baseline does not, and the reverse.
+  python3 "$ROOT/scripts/explain-wins.py" "$root" > "$root/why-crush.md"
 }
 
 draw_figures() {
@@ -256,9 +263,11 @@ export BENCHMARK_KEEP_PLEAN_CONFIG="$plean_config"
 
 printf 'Dataset: %s\n' "$dataset"
 printf 'Suites:  %s\n' "$suites"
-printf 'Lanes:   auto duper grind lean-smt %s\n' \
+printf 'Lanes:   auto duper grind lean-smt leanhammer %s\n' \
   "$(printf 'crush-%s ' $CRUSH_MODES)"
 printf 'Repeats: %s, solver %s, timeout %ss\n' "$REPEATS" "$SOLVER" "$TIMEOUT"
+printf 'Fairness: preprocessing %s and the same hints for every Loom/Velvet lane\n' \
+  "$PREPROCESS"
 if [[ "$require_cache" == "true" ]]; then
   REQUIRE_MATHLIB_CACHE=true
   printf 'Cache:   required; a miss stops the run\n'
@@ -282,7 +291,7 @@ fi
 # directly rather than through RUN_* switches.
 if run_suite curated; then
   printf '\n=== curated ===\n'
-  curated_profiles="smt-only grind-only duper-only auto-smt"
+  curated_profiles="smt-only grind-only duper-only auto-smt hammer"
   for mode in $CRUSH_MODES; do
     curated_profiles="crush-$mode $curated_profiles"
   done
@@ -302,11 +311,12 @@ if run_suite corpora; then
   # Shared Crush/grind and Loom/Cashmere consumers finish before cleanup.
   RUN_CURATED=false \
   RUN_AUTO=true RUN_DUPER=true RUN_CRUSH=true RUN_GRIND=true RUN_SMT=true \
+  RUN_HAMMER=true \
   KEEP_WORKTREES="$keep_trees" RECLAIM_BUILD_TREES="$reclaim_build_trees" \
   CRUSH_MODES="$CRUSH_MODES" \
   SMT_TREE_ROOT="$SMT_TREE_ROOT" \
   REPEATS="$REPEATS" SOLVER="$SOLVER" TIMEOUT="$TIMEOUT" \
-  DUPER_TIMEOUT="$DUPER_TIMEOUT" \
+  DUPER_TIMEOUT="$DUPER_TIMEOUT" PREPROCESS="$PREPROCESS" \
   MAX_HEARTBEATS="$MAX_HEARTBEATS" MAX_RECURSION_DEPTH="$MAX_RECURSION_DEPTH" \
   CRUSH_PROFILE=true \
   RESUME="$resume" OUT_DIR="$dataset/corpora" \
@@ -324,7 +334,9 @@ if run_suite plean; then
     if [[ "$REQUIRE_MATHLIB_CACHE" == true ]]; then
       plean_setup_args+=(--require-cache)
     fi
+    # Like the corpora's Crush lanes, PLean measures this checkout's Crush.
     python3 "$ROOT/scripts/setup-plean-shared.py" --out "$plean_environment" \
+      --local-crush "$ROOT" \
       ${plean_setup_args[@]+"${plean_setup_args[@]}"}
     plean_config="$plean_environment/run-config.json"
   fi

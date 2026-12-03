@@ -6,13 +6,15 @@
   "toolchains": {"modern": "leanprover/lean4:v4.32.2", "auto": "leanprover/lean4:v4.24.0"},
   "compiler_commits": {"modern": "f3b06c705e6c85f5314019d5d3baab0fec5b580c", "auto": "797c613eb9b6d4ec95db23e3e00af9ac6657f24b"},
   "source_bundle_sha256": {
-    "modern": "274c9f31459e1949de1edb70ed553b839119ff3c9fded1b58b450faefbe3d935",
-    "auto": "9f36c5fd9af749189e8565886352dc9e1d81c1c928564fe80c9de2d7af7e604d"
+    "modern": "018e12a04675619cc90fdda65f9ed2dd8ee92a41f822bf0cb0d79c1140ef6b34",
+    "auto": "713578b0c59082b308e74580aad04c67f9d508fb7ef7f8c9ca629e43d062671c"
   },
   "modern": {
     "Crush": {"url": "https://github.com/AD1024/lean-crush.git", "rev": "3b009bb9bf535c27b2d9ce85a243aa68c1891f6a"},
     "Duper": {"url": "https://github.com/leanprover-community/duper.git", "rev": "ca7c5862bee2e62e019e6a1b70ce95612b6b6365"},
     "Smt": {"url": "https://github.com/ufmg-smite/lean-smt.git", "rev": "e50256657e5d213241005bcf353f28d13f3e6ea7"},
+    "Hammer": {"url": "https://github.com/AD1024/LeanHammer.git", "rev": "c24da67b4e91bc71068160d1a4b64299caa71dfb"},
+    "premise-selection": {"url": "https://github.com/hanwenzhu/premise-selection", "rev": "d25e7b41f0afe92bcbc4be2fec7724eac120fbe0"},
     "auto": {"url": "https://github.com/leanprover-community/lean-auto.git", "rev": "1175ff6b958ad9513fe4830f9fca11ebe59eb78d"},
     "cvc5": {"url": "https://github.com/abdoo8080/lean-cvc5.git", "rev": "a3ffc29af30f97e41e32356f21296d0a3e0f7c04"},
     "Loom": {"url": "https://github.com/AD1024/loom.git", "rev": "ec16b95ff8bbd047248de031cabd3160847e4b1b"},

@@ -5,10 +5,10 @@ diff --git a/lakefile.lean b/lakefile.lean
  
  require "leanprover-community" / "mathlib" @ git "v4.32.2"
  require crush from git "https://github.com/AD1024/lean-crush.git" @ "main"
-+-- The lean-smt lane for Loom. Added by the benchmark harness: the
-+-- pinned revision predates lean-smt, and `lake update Smt` leaves every
++-- The LeanHammer lane for Loom. Added by the benchmark harness: the
++-- pinned revision predates LeanHammer, and `lake update Hammer` leaves every
 +-- revision this manifest already pins exactly where it is.
-+require Smt from git "@SMT_REPO_URL@" @ "@SMT_REV@"
++require Hammer from git "@HAMMER_REPO_URL@" @ "@HAMMER_REV@"
  
  package Loom where
    leanOptions :=  #[⟨`pp.unicode.fun , true⟩] -- pretty-prints `fun a ↦ b`

@@ -38,24 +38,78 @@ def pverifySmtCloseProfiled : TacticM Unit := pverifySmtCloseDefault
 OPTION = '''
 open Lean Elab Tactic
 register_option pverify.benchmark.backend : String := { defValue := "unset" }
+
+/-- An abort carries no message of its own (`all_goals` logs each goal's error,
+then aborts); report the errors logged before it instead. -/
+def pverifyBenchLog : TacticM (Array Message) := do
+  return (← Core.getMessageLog).reportedPlusUnreported.toArray
+
+/-- The last error the current obligation's backend raised. Outside the
+elaboration state, so backtracking by an enclosing `first` does not erase it;
+cleared when an obligation starts. -/
+initialize pverifyBenchBackendError : IO.Ref (Option String) ← IO.mkRef none
+
+/-- Run the backend, recording any error it raises before rethrowing it. -/
+def pverifyBenchRecord (backend : TacticM Unit) : TacticM Unit := do
+  tryCatchRuntimeEx backend fun e => do
+    unless e matches .internal .. do
+      let message ← e.toMessageData.toString
+      liftM (m := IO) (pverifyBenchBackendError.set (some message))
+    throw e
+
+def pverifyBenchFailureText (e : Exception) (logBefore : Nat) : TacticM String := do
+  if e matches .internal .. then
+    let log ← pverifyBenchLog
+    let errors ← ((log.extract logBefore log.size).filter (·.severity == .error)).mapM
+      (·.data.toString)
+    unless errors.isEmpty do
+      return String.intercalate " | " errors.toList
+    if let some message ← liftM (m := IO) pverifyBenchBackendError.get then
+      return message
+  e.toMessageData.toString
+
 syntax "pverify_selected_backend" : tactic
 elab_rules : tactic
-  | `(tactic| pverify_selected_backend) => do
+  | `(tactic| pverify_selected_backend) => pverifyBenchRecord do
     match pverify.benchmark.backend.get (← getOptions) with
 '''
 BACKENDS = {
-    'modern': 'import Crush\nimport Duper\nimport Smt\n' + OPTION + '''
-    | "crush" => evalTactic (← `(tactic| crush [*]))
-    | "grind" => evalTactic (← `(tactic| grind (splits := 20)))
-    | "duper" => evalTactic (← `(tactic| duper [*]))
-    | "smt" => evalTactic (← `(tactic| smt +mono (timeout := 5) [*]))
+    # One environment for every backend. Each case ends in `done`, so a backend
+    # that returns with the goal open (LeanHammer, lean-smt after a replay gap)
+    # fails like the others and the scaffold's fallback alternatives still run.
+    # LeanHammer is pinned upstream; select premises locally, never in the cloud.
+    'modern': 'import Crush\nimport Duper\nimport Smt\nimport Hammer\nimport Auto\n\n'
+              'set_library_suggestions open Lean.LibrarySuggestions in '
+              'sineQuaNonSelector.intersperse currentFile\n' + OPTION + '''
+    | "crush" => evalTactic (← `(tactic| (crush [*]; done)))
+    | "grind" => evalTactic (← `(tactic| (grind (splits := 20); done)))
+    | "duper" => evalTactic (← `(tactic| (duper [*]; done)))
+    | "smt" => evalTactic (← `(tactic| (smt +mono (timeout := 5) [*]; done)))
+    | "hammer" => evalTactic (← `(tactic| (hammer; done)))
+    -- lean-auto querying cvc5 and trusting its verdict, as in the Curated lane.
+    | "auto" =>
+      withOptions (fun opts => opts
+          |>.setBool `auto.smt true
+          |>.set `auto.smt.solver.name "cvc5"
+          |>.set `auto.smt.timeout (5 : Nat)
+          |>.setBool `auto.smt.trust true
+          |>.setBool `auto.native false) do
+        evalTactic (← `(tactic| (auto [*]; done)))
     | other => throwError "unsupported benchmark backend: {other}"
 ''',
+    # Kept for the scaffold audit only; every lane now runs in `modern`.
     'auto': 'import Loom.SMT\n' + OPTION + '''
     | "auto" => evalTactic (← `(tactic| loom_smt [*]))
     | other => throwError "unsupported benchmark backend: {other}"
 ''',
 }
+
+
+def replace_exactly(text, old, new, count=1):
+    found = text.count(old)
+    if found != count:
+        raise ValueError(f'expected {count} occurrence(s) of {old[:60]!r}, found {found}')
+    return text.replace(old, new)
 
 
 def read_git(repo, rev, relative):
@@ -64,23 +118,41 @@ def read_git(repo, rev, relative):
 
 def common_tactic(original):
     text = ablation.patch_tactic(original, 'crush')
-    text = text.replace('import Loom.SMT', 'import PLean.Verify.BenchBackend')
+    text = replace_exactly(text, 'import Loom.SMT', 'import PLean.Verify.BenchBackend')
     start = text.index('/-! ## Obligation cache')
     end = text.index('syntax "pverify_smt" : tactic', start)
     text = text[:start] + COMMON_CLOSE + text[end:]
-    text = text.replace('pverify_backend (crush [*])', 'pverify_backend (pverify_selected_backend)')
+    text = replace_exactly(text, 'pverify_backend (crush [*])', 'pverify_backend (pverify_selected_backend)')
     # Record the original VC type before any backend-dependent attempt.
     anchor = '        let savedGoals ← getGoals\n'
-    text = text.replace(anchor, anchor + '''        for g in savedGoals do
+    text = replace_exactly(text, anchor, anchor + '''        for g in savedGoals do
           let ty ← instantiateMVars (← g.getType)
           IO.println s!"PLEAN_VC_TYPE\\t{← currentObligationKey}\\t{Json.compress (toJson (reprStr ty))}"
 ''')
-    text = text.replace('        let benchStart ← IO.monoNanosNow\n', '')
-    text = text.replace('        let mut diagnostic : Option String := none',
-                        '        let benchStart ← IO.monoNanosNow\n        let mut diagnostic : Option String := none')
+    # Record the backend's own errors, not the abort that follows them, in both
+    # of the scaffold's diagnostic slots.
+    text = replace_exactly(text, '''        try
+          evalTactic (← `(tactic| ($ts:tacticSeq)))
+        catch e =>
+          diagnostic := some (← e.toMessageData.toString)''', '''        liftM (m := IO) (pverifyBenchBackendError.set none)
+        let logBefore := (← pverifyBenchLog).size
+        try
+          evalTactic (← `(tactic| ($ts:tacticSeq)))
+        catch e =>
+          diagnostic := some (← pverifyBenchFailureText e logBefore)''')
+    text = replace_exactly(text, '''        catch e =>
+          let msg ← e.toMessageData.toString
+          let key ← currentObligationKey
+          liftM (modifyDiag key fun d => { d with smt := some msg })''', '''        catch e =>
+          let msg ← pverifyBenchFailureText e log0.reportedPlusUnreported.size
+          let key ← currentObligationKey
+          liftM (modifyDiag key fun d => { d with smt := some msg })''')
+    text = replace_exactly(text, '        let benchStart ← IO.monoNanosNow\n', '')
+    text = replace_exactly(text, '        let mut diagnostic : Option String := none',
+                           '        let benchStart ← IO.monoNanosNow\n        let mut diagnostic : Option String := none')
     # Do not pay for a duplicate leaf call left by removing alternative provers.
-    text = text.replace('first | pverify_smt | (refine ⟨?_, ?_⟩ <;> pverify_smt) | pverify_smt',
-                        'first | pverify_smt | (refine ⟨?_, ?_⟩ <;> pverify_smt)')
+    text = replace_exactly(text, 'first | pverify_smt | (refine ⟨?_, ?_⟩ <;> pverify_smt) | pverify_smt',
+                           'first | pverify_smt | (refine ⟨?_, ?_⟩ <;> pverify_smt)')
     return text
 
 

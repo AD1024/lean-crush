@@ -26,12 +26,14 @@ LANE_LABELS = {
     "crush-alethe": "Crush w/ Alethe",
     "crush-portfolio": "Crush w/ UNSAT Core+Alethe",
     "smt-only": "lean-smt",
+    "hammer": "LeanHammer",
 }
 
 BACKEND_LABELS = {
     "auto": "Auto",
     "duper": "Duper",
     "lean-smt": "lean-smt",
+    "leanhammer": "LeanHammer",
     "crush": "Crush (SMT trusted)",
     "crush-checked": "Crush (kernel-checked)",
     "grind": "grind",
@@ -40,7 +42,9 @@ BACKEND_LABELS = {
 # Column order for every headline table and figure. The kernel-checked Crush
 # series sits last so it reads below grind, the strongest proof-producing
 # baseline it is the one to compare against.
-BACKEND_ORDER = ("auto", "duper", "lean-smt", "crush", "grind", "crush-checked")
+BACKEND_ORDER = (
+    "auto", "duper", "lean-smt", "leanhammer", "crush", "grind", "crush-checked"
+)
 
 SUITE_LABELS = {
     "curated": "Curated",
@@ -65,6 +69,8 @@ BACKEND_COLORS = {
     "auto": "#E69F00",
     "duper": "#CC79A7",
     "lean-smt": "#009E73",
+    # Okabe-Ito vermillion, the one hue the other series leave unused.
+    "leanhammer": "#D55E00",
     "crush": "#0072B2",
     # Okabe-Ito sky blue: same family as trusted Crush, still distinct.
     "crush-checked": "#56B4E9",
@@ -84,6 +90,7 @@ LANE_ORDER = (
     "duper",
     "duper-only",
     "smt-only",
+    "hammer",
     "crush-only",
     "crush-verify",
     "crush-core",
@@ -102,6 +109,7 @@ LANE_COLORS = {
     "duper": "#CC79A7",
     "duper-only": "#CC79A7",
     "smt-only": "#009E73",
+    "hammer": "#D55E00",
     "crush-only": "#003F5C",
     "crush-verify": "#3A3A3A",
     "crush-core": "#8C6BB1",

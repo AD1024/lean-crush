@@ -59,7 +59,9 @@ def clean_env():
 
 
 class Setup:
-    def __init__(self, root, lock, require_cache=False):
+    def __init__(self, root, lock, require_cache=False, local_crush=None):
+        self.local_crush = local_crush
+        self.local_crush_record = None
         self.root, self.lock, self.require_cache = root.resolve(), lock, require_cache
         self.env = clean_env()
         # Keep package caches inside this environment, including on a cold build.
@@ -108,6 +110,24 @@ class Setup:
         self.pins[str(path)] = spec
         self.verify_checkout(path, spec)
         return path
+
+    def overlay_crush(self, package):
+        """Build the modern tree against a local Crush, as the corpora harness does.
+
+        The pinned checkout is fetched and verified first; its sources are then replaced by
+        the local ones, and the package is dropped from the pins. The manifest records the
+        local commit, whether it had uncommitted changes, and a hash of the sources used.
+        """
+        source = self.local_crush
+        require((source / 'Crush.lean').is_file(), f'No Crush sources at {source}')
+        shutil.rmtree(package / 'Crush')
+        shutil.copytree(source / 'Crush', package / 'Crush')
+        shutil.copy2(source / 'Crush.lean', package / 'Crush.lean')
+        self.pins.pop(str(package), None)
+        dirty = self.output(['git', '-C', source, 'status', '--porcelain', '--', 'Crush', 'Crush.lean'])
+        self.local_crush_record = {
+            'root': str(source), 'commit': self.output(['git', '-C', source, 'rev-parse', 'HEAD']),
+            'dirty': bool(dirty), 'sources_sha256': source_hash(package / 'Crush')}
 
     def verify_checkout(self, path, spec):
         require(not path.is_symlink(), f'Package became a symlink: {path}')
@@ -208,6 +228,8 @@ class Setup:
             packages[variant] = {name: self.checkout(f'{variant}/{name}', spec,
                                     self.root / 'dependencies' / variant / name)
                                  for name, spec in self.lock[variant].items()}
+            if variant == 'modern' and self.local_crush is not None:
+                self.overlay_crush(packages[variant]['Crush'])
             tree = self.root / ('modern' if variant == 'modern' else 'auto-compat')
             if not tree.exists():
                 command = [sys.executable, HERE / 'prepare-plean-shared.py', '--repo', p,
@@ -239,7 +261,8 @@ class Setup:
                 library = pkgs['cvc5'] / ('.lake/build/lib/libcvc5_cvc5' + suffix)
                 require(library.exists(), f'Native cvc5 binding missing: {library}')
                 dynlibs = [str(library)]
-                ordered = [pkgs[k] for k in ['Duper', 'Smt', 'auto', 'cvc5', 'Loom', 'Crush']]
+                ordered = [pkgs[k] for k in ['Duper', 'Smt', 'auto', 'cvc5', 'premise-selection',
+                                             'Hammer', 'Loom', 'Crush']]
             else:
                 ordered = [pkgs['Loom'], pkgs['auto']]
             tree = Path(settings[variant]['tree'])
@@ -284,6 +307,8 @@ class Setup:
                                'auto': {k: v['rev'] for k, v in self.lock['auto'].items()},
                                'external_cvc5': self.lock['external_cvc5']['version'],
                                'embedded_cvc5': self.lock['embedded_cvc5_version']}}
+        if self.local_crush_record is not None:
+            config['local_crush'] = self.local_crush_record
         save(self.root / 'provisioning-manifest.json', {
             'lock': self.lock, 'config': config, 'source_pins': self.pins,
             'source_bundle_sha256': {v: source_hash(Path(settings[v]['tree'])) for v in settings},
@@ -312,11 +337,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--require-cache', action='store_true')
+    parser.add_argument('--local-crush', type=Path,
+                        help='build PLean against this lean-crush checkout instead of the pinned Crush')
     args = parser.parse_args()
     require(not args.out.is_symlink(), 'Refusing a symlink setup directory')
     root = args.out.resolve()
     identity = {'lock_sha256': digest(LOCK), 'scripts_sha256': {name: digest(HERE / name) for name in
-                ['setup-plean-shared.py', 'prepare-plean-shared.py', 'prepare-plean-backend-only.py', 'build-lean-direct.py']}}
+                ['setup-plean-shared.py', 'prepare-plean-shared.py', 'prepare-plean-backend-only.py', 'build-lean-direct.py']},
+                'local_crush': str(args.local_crush.resolve()) if args.local_crush else None}
     if root.exists():
         marker = root / 'setup-identity.json'
         require(marker.exists(), f'Refusing to modify an environment not created by this setup: {root}')
@@ -326,7 +354,8 @@ def main():
         save(root / 'setup-identity.json', identity)
     with (root / 'setup.lock').open('a') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        setup = Setup(root, json.loads(LOCK.read_text()), args.require_cache)
+        setup = Setup(root, json.loads(LOCK.read_text()), args.require_cache,
+                      args.local_crush.resolve() if args.local_crush else None)
         if (root / 'run-config.json').exists():
             setup.verify_ready()
         else:

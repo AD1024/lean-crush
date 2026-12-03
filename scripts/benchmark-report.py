@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Optional
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from failure_reasons import closing_route, failure_reason  # noqa: E402
+
+
 csv.field_size_limit(sys.maxsize)
 
 
@@ -23,6 +27,9 @@ RECONSTRUCTION_LANES = (
 # cvc5, and replays the Alethe certificate in Lean, so it is comparable with
 # Crush's strict Alethe lane and with the reconstruction portfolio.
 SMT_LANE = "smt-only"
+
+# LeanHammer runs under one lane name in every suite.
+HAMMER_LANE = "hammer"
 
 # Checked-reconstruction lanes compared across tools. Each one must return a
 # Lean proof term, so a lane that only trusts the SMT verdict is excluded.
@@ -43,6 +50,7 @@ RECONSTRUCTION_ACCEPTED_OUTCOMES = {
     "crush-portfolio": {
         "selected-fact",
         "pre-reconstructed",
+        "cpc-reconstructed",
         "alethe-reconstructed",
         "core-reconstructed",
     },
@@ -220,6 +228,7 @@ def failure_mode(
             candidates.append("solver-sat")
         elif outcome not in {
             "alethe-reconstructed",
+            "cpc-reconstructed",
             "core-reconstructed",
             "pre-reconstructed",
             "selected-fact",
@@ -271,12 +280,13 @@ def canonical_crush_lane(lanes: set[str]) -> Optional[str]:
 
 
 def head_to_head_crush_lane(lanes: set[str]) -> Optional[str]:
-    """The Crush lane a baseline is compared against, head to head.
+    """The Crush lane a baseline is compared against in `comparison.tsv`.
 
-    The portfolio lane, because every baseline in this table returns a proof
-    term rather than trusting the solver, and comparing them against the
-    trusted lane would charge Crush none of the cost of producing one. Falls
-    back to the trusted lane only when reconstruction was not measured.
+    The portfolio lane, which returns a kernel-checked proof. lean-auto trusts
+    the solver instead, so `head-to-head-reasons.tsv` also records every
+    baseline against the trusted lane, and `explain-wins.py` pairs lean-auto
+    with it. Falls back to the trusted lane only when reconstruction was not
+    measured.
     """
     for lane in ("crush-portfolio", "crush-verify"):
         if lane in lanes:
@@ -303,6 +313,8 @@ def headline_lane_map(suite: str, lanes: set[str]) -> list[tuple[str, str]]:
             selected.append((backend, lane))
     if SMT_LANE in lanes:
         selected.append(("lean-smt", SMT_LANE))
+    if HAMMER_LANE in lanes:
+        selected.append(("leanhammer", HAMMER_LANE))
     crush_lane = canonical_crush_lane(lanes)
     if crush_lane is not None:
         selected.append(("crush", crush_lane))
@@ -395,6 +407,7 @@ def normalized_outcome(
             "pre-reconstructed",
             "selected-fact",
             "alethe-reconstructed",
+            "cpc-reconstructed",
             "core-reconstructed",
         }:
             continue
@@ -517,6 +530,87 @@ def comparison_rows(
                 ]
             )
     return output
+
+
+FAILURE_COLUMNS = ["suite", "lane", "vc_key", "reason", "message"]
+FAILURE_REASON_COLUMNS = ["suite", "lane", "reason", "vcs"]
+HEAD_TO_HEAD_REASON_COLUMNS = [
+    "suite", "baseline", "baseline_lane", "crush_lane", "winner",
+    "winner_route", "loser_reason", "vcs",
+]
+
+
+def failure_rows(
+    attempts: dict[tuple[str, str, str], list[dict[str, str]]],
+    profiles: list[dict[str, str]],
+) -> list[list[object]]:
+    """Every failed VC attempt with its classified reason."""
+    profile_groups = profiles_by_vc(profiles)
+    output: list[list[object]] = []
+    for (suite, lane, vc), rows in sorted(attempts.items()):
+        if all_pass(rows):
+            continue
+        message = next(
+            (row["message"] for row in rows if row["status"] != "pass"), "-"
+        )
+        output.append([
+            suite, lane, vc,
+            failure_reason(rows, profile_groups.get((suite, lane, vc), [])),
+            " ".join(message.split())[:2000],
+        ])
+    return output
+
+
+def failure_reason_rows(failures: list[list[object]]) -> list[list[object]]:
+    counts = Counter((row[0], row[1], row[3]) for row in failures)
+    return [
+        [suite, lane, why, n]
+        for (suite, lane, why), n in sorted(
+            counts.items(), key=lambda item: (item[0][0], item[0][1], -item[1])
+        )
+    ]
+
+
+def head_to_head_reason_rows(
+    attempts: dict[tuple[str, str, str], list[dict[str, str]]],
+    profiles: list[dict[str, str]],
+) -> list[list[object]]:
+    """For VCs exactly one of a baseline and Crush proves: who, how, and why not.
+
+    `winner_route` says how the winner closed the VC, so wins that came from
+    shared preprocessing or the host are visible as such.
+    """
+    profile_groups = profiles_by_vc(profiles)
+    lanes_by_suite: dict[str, set[str]] = defaultdict(set)
+    for suite, lane, _ in attempts:
+        lanes_by_suite[suite].add(lane)
+    counts: Counter[tuple[str, ...]] = Counter()
+    for suite, lanes in sorted(lanes_by_suite.items()):
+        crush_lanes = [l for l in ("crush-portfolio", "crush-verify") if l in lanes]
+        for backend, baseline_lane in headline_lane_map(suite, lanes):
+            if backend.startswith("crush"):
+                continue
+            for crush_lane in crush_lanes:
+                for (row_suite, lane, vc), rows in attempts.items():
+                    if row_suite != suite or lane != baseline_lane:
+                        continue
+                    crush_rows = attempts.get((suite, crush_lane, vc))
+                    if crush_rows is None:
+                        continue
+                    base_ok, crush_ok = all_pass(rows), all_pass(crush_rows)
+                    if base_ok == crush_ok:
+                        continue
+                    win_lane, win_rows, lose_lane, lose_rows = (
+                        (crush_lane, crush_rows, baseline_lane, rows) if crush_ok
+                        else (baseline_lane, rows, crush_lane, crush_rows)
+                    )
+                    counts[(
+                        suite, backend, baseline_lane, crush_lane,
+                        "crush" if crush_ok else backend,
+                        closing_route(win_rows, profile_groups.get((suite, win_lane, vc), [])),
+                        failure_reason(lose_rows, profile_groups.get((suite, lose_lane, vc), [])),
+                    )] += 1
+    return [[*key, n] for key, n in sorted(counts.items(), key=lambda kv: (kv[0][:5], -kv[1]))]
 
 
 def validate_uniform_headline(
@@ -1087,6 +1181,18 @@ def main() -> None:
             "ms_per_kib",
         ],
         alethe_scaling_summary_rows(scaling),
+    )
+    failures = failure_rows(attempts, profiles)
+    write_tsv(args.out_dir / "failures.tsv", FAILURE_COLUMNS, failures)
+    write_tsv(
+        args.out_dir / "failure-reasons.tsv",
+        FAILURE_REASON_COLUMNS,
+        failure_reason_rows(failures),
+    )
+    write_tsv(
+        args.out_dir / "head-to-head-reasons.tsv",
+        HEAD_TO_HEAD_REASON_COLUMNS,
+        head_to_head_reason_rows(attempts, profiles),
     )
     if args.require_uniform_headline:
         validate_uniform_headline(attempts)

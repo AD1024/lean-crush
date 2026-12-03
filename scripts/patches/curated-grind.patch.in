@@ -1,0 +1,21 @@
+diff --git a/Curated/Harness.lean b/Curated/Harness.lean
+index add377f..51f3517 100644
+--- a/Curated/Harness.lean
++++ b/Curated/Harness.lean
+@@ -16,7 +16,16 @@ baselines rather than a placeholder.
+ 
+ open Lean Elab Tactic
+ 
++/-- `grind` uses every local hypothesis already and rejects one named as a
++parameter, so only global premises are passed. -/
++private def globalPremises (premises : TSyntaxArray `term) : TacticM (TSyntaxArray `term) :=
++  withMainContext do
++    let lctx ← getLCtx
++    return premises.filter fun premise =>
++      !(premise.raw.isIdent && (lctx.findFromUserName? premise.raw.getId).isSome)
++
+ private def runBenchmarkGrind (premises : TSyntaxArray `term) : TacticM Unit := do
++  let premises ← globalPremises premises
+   let params : TSyntaxArray `Lean.Parser.Tactic.grindParam ←
+     premises.mapM fun premise => do
+       let premise : TSyntax `term := ⟨premise⟩
