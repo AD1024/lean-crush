@@ -590,13 +590,20 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
       return some (closedByKernel "a selected fact")
     -- Keep pre-solver search settings independent of the discharge trust policy.
     let saved ← saveState
+    let preLimit := cfg.preHeartbeats * 1000
+    let preStart ← IO.getNumHeartbeats
     let closed ← prof.time "pre-reconstruct" <| tryCatchRuntimeEx
-      (tryPreReconstruct goal collected.facts (selectedRuleSearch := cfg.preRuleSearch)
-        (snapshot? := some snapshot))
+      (withHeartbeatLimit preLimit <|
+        tryPreReconstruct goal collected.facts (selectedRuleSearch := cfg.preRuleSearch)
+          (snapshot? := some snapshot))
       fun e => do
         trace[crush.reconstruct] "pre-SMT reconstruction declined: {e.toMessageData}"
         restoreState saved
         return false
+    -- The pass's stages catch the limit themselves, so it is detected here.
+    if !closed && preLimit != 0 && (← IO.getNumHeartbeats) - preStart ≥ preLimit then
+      trace[crush.reconstruct] "pre-SMT reconstruction reached its heartbeat limit \
+        (`crush.preReconstruct.heartbeats` = {cfg.preHeartbeats}); declined"
     if closed then
       trace[crush.result] "pre-translation checked proof succeeded; skipped SMT"
       reportRunProfile cfg prof profileContext? "pre-reconstructed" "not-attempted"

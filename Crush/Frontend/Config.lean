@@ -213,6 +213,14 @@ register_option crush.preReconstruct.ruleSearch : Bool := {
             otherwise have to reach, and spends time on searches that fail."
 }
 
+register_option crush.preReconstruct.heartbeats : Nat := {
+  defValue := 50000
+  descr := "Heartbeat limit (in thousands, like `maxHeartbeats`) of the pre-SMT pass, \
+            capped at half of what the enclosing limit leaves. A pass that reaches it \
+            declines and the goal goes to the solver. 0 leaves the pass only the \
+            enclosing limit."
+}
+
 register_option crush.reconstruct : ReconstructMode := {
   defValue := ReconstructMode.auto
   descr := "Which reconstruction path to use when `crush.trust` asks for one: auto \
@@ -290,6 +298,7 @@ structure Config where
   traceScript    : Bool      := false
   autoUnfold     : Bool      := true
   preRuleSearch  : Bool      := false
+  preHeartbeats  : Nat       := 50000
   reconstruct    : ReconstructMode := .auto
   trustBvDecide  : Bool      := false
   trustNativeDecide : Bool   := false
@@ -341,6 +350,7 @@ def Config.ofOptions (opts : Options) : Config := Id.run do
     traceScript    := crush.trace.script.get opts
     autoUnfold     := crush.autoUnfold.get opts
     preRuleSearch  := crush.preReconstruct.ruleSearch.get opts
+    preHeartbeats  := crush.preReconstruct.heartbeats.get opts
     reconstruct    := reconstruct
     trustBvDecide  := crush.reconstruct.trustBvDecide.get opts
     trustNativeDecide := crush.reconstruct.trustNativeDecide.get opts

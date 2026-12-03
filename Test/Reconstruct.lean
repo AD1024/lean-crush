@@ -140,6 +140,15 @@ theorem pre_smt_list_witness {α : Type} (value : α) :
 #guard_msgs in
 #print axioms pre_smt_list_witness
 
+-- Out of `crush.preReconstruct.heartbeats`, the pass declines, and the goal goes to the
+-- solver, which finds a model.
+/-- error: crush: could not prove the goal — the solver found a model: -/
+#guard_msgs(error, substring := true) in
+set_option crush.trust "trust" in
+set_option crush.preReconstruct.heartbeats 1 in
+example {α : Type} (value : α) : ∃ values : List α, firstIs value values := by
+  crush
+
 inductive WitnessTree (α : Type) where
   | empty
   | node (value : α) (rest : WitnessTree α)

@@ -126,6 +126,13 @@ backend `"none"` bypasses it to ensure script emission. These exceptions apply
 regardless of the rule-search setting. Successful early proofs avoid SMT;
 unsuccessful searches still cost time.
 
+{optionDocs crush.preReconstruct.heartbeats}
+
+The early pass is speculative. Its finishers, `simp_all` among them, run over every
+selected fact, and with many large hypotheses one call can take far longer than the
+solver would. Once the pass reaches this limit it declines, and the goal proceeds to
+SMT unchanged; `trace.crush.reconstruct` reports it.
+
 {optionDocs crush.reconstruct}
 
 Use `"auto"` for ordinary checked proofs. `"core"` uses Z3 or cvc5's unsat

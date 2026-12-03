@@ -93,6 +93,9 @@ The remedy depends on the expensive phase:
 
 * Collection or premise selection: lower `crush.premises.max` or use an explicit
   hint list.
+* Pre-reconstruction: the early checked pass declines at
+  `crush.preReconstruct.heartbeats`. Raise it when `trace.crush.reconstruct` reports
+  the limit on a goal the pass should close; lower it when the pass rarely closes yours.
 * Monomorphization: remove irrelevant polymorphic hints before raising
   `crush.mono.fuel` or `crush.mono.rounds`.
 * Ground instantiation: reduce quantified hints, or adjust `crush.inst.fuel` and
