@@ -1,15 +1,15 @@
 import Lean
-open Lean
+import Crush.Solver.Replay.Format
 
 /-!
 # Configuration options for lean-crush
 
-Every knob is a real `register_option` so it participates in `set_option`,
-tab-completion, and `#help option`. Options are grouped by subsystem with the
-`crush.*` prefix. The tactic reads these into a `Crush.Config` record once at
-entry (see `Crush/Frontend/Tactic.lean`) so downstream code passes a value
-rather than repeatedly touching the option environment.
+Registered `crush.*` options support `set_option`, completion, and option help.
+`Config.ofOptions` resolves them into a pure record while retaining parse errors;
+`Config.validate` rejects invalid configurations before proof automation begins.
 -/
+
+open Lean
 
 namespace Crush
 
@@ -60,36 +60,34 @@ instance : KVMap.Value TrustMode where
     | "reconstructOrTrust" => some .reconstructOrTrust
     | _ => none
 
-/-- Which reconstruction path(s) to use under a reconstructing `TrustMode`.
-
-There are two independent ways to turn an `unsat` into a Lean proof, with different
-reach, so this selects between them:
-
-* replaying the solver's proof certificate step by step (`Crush/Solver/AletheReplay.lean`),
-  which needs cvc5 and handles long inference chains;
-* the core-directed finisher ladder (`Crush/Solver/Reconstruct.lean`), which requires a
-  backend-provided unsat core and one Lean tactic to re-find the whole argument. -/
+/-- Certificate selection and core-guided reconstruction. -/
 inductive ReconstructMode where
-  /-- Try Alethe certificate replay first, then the finisher ladder. The default: replay
-  reaches goals the ladder cannot, and declining is cheap, so trying both closes the most. -/
+  /-- On cvc5: CPC replay, then core-guided reconstruction, then Alethe replay of a
+  second certificate for the same query. -/
   | auto
-  /-- Alethe certificate replay only; do not fall back to the ladder. For working on replay
-  itself, where a silent fallback would mask whether replay actually succeeded. -/
+  /-- Alethe replay, with core fallback unless explicitly disabled. -/
   | alethe
-  /-- Core-directed finisher ladder only; ignore any certificate. Also what a backend
-  that emits no Alethe proof (z3) effectively gets. -/
+  /-- CPC replay, with core fallback unless explicitly disabled. -/
+  | cpc
+  /-- Core-guided reconstruction without certificate replay. -/
   | core
   deriving BEq, Hashable, Inhabited, Repr
 
 instance : ToString ReconstructMode where
   toString
-    | .auto => "auto" | .alethe => "alethe" | .core => "core"
+    | .auto => "auto" | .alethe => "alethe" | .cpc => "cpc" | .core => "core"
 
 instance : KVMap.Value ReconstructMode where
   toDataValue m := toString m
   ofDataValue?
-    | "auto" => some .auto | "alethe" => some .alethe | "core" => some .core
+    | "auto" => some .auto | "alethe" | "Alethe" => some .alethe
+    | "cpc" | "CPC" => some .cpc | "core" => some .core
     | _ => none
+
+/-- The certificate format of the first query; automatic mode starts with CPC. -/
+def ReconstructMode.format : ReconstructMode → ReplayFormat
+  | .cpc | .auto => .cpc
+  | _ => .alethe
 
 /-- Strategy for eliminating higher-order features before hitting first-order SMT. -/
 inductive HOMode where
@@ -122,8 +120,11 @@ register_option crush.backend : Backend := {
 
 register_option crush.timeout : Nat := {
   defValue := 10
-  descr := "Per-query solver wall-clock timeout in seconds. Enforced by lean-crush \
-            in addition to the solver's own limit, so a hung solver is always killed."
+  descr := "Per-call solver wall-clock limit in seconds; 0 means no limit. Each query \
+            gets what is left of it as the solver's own limit, and every query of the \
+            call is killed 2 s after it. A ground-instance query that runs first gets \
+            at most half of it, in whole seconds; the quantified fallback after it is \
+            skipped when less than one second is left."
 }
 
 register_option crush.trust : TrustMode := {
@@ -213,17 +214,17 @@ register_option crush.preReconstruct.ruleSearch : Bool := {
 
 register_option crush.reconstruct : ReconstructMode := {
   defValue := ReconstructMode.auto
-  descr := "Which reconstruction path to use when `crush.trust` asks for one: auto \
-            (default — try the Alethe certificate, then the finisher ladder), alethe \
-            (cvc5 Alethe certificate only, no ladder fallback), or core (finisher ladder \
-            only, ignoring any certificate). Both paths end in a kernel-checked term and \
-            neither can close a goal on the solver's word; they differ in reach. Alethe \
-            replay handles long chains of trivial inferences (Boolean pigeonhole, deep EUF \
-            conflicts) but needs cvc5 ≥ 1.3; the ladder needs one Lean tactic to re-find \
-            the whole argument and an unsat core (available from Z3 and cvc5, but not \
-            currently Bitwuzla). Under `alethe`, a goal whose \
-            certificate cannot be replayed fails rather than falling back — useful when \
-            working on replay itself, where a silent fallback hides whether it worked."
+  descr := "Reconstruction path: auto (on cvc5: CPC replay, then core reconstruction, \
+            then Alethe replay), \
+            alethe, cpc, or core. Explicit Alethe and CPC modes require cvc5 and \
+            default to checked core-guided fallback when replay fails."
+}
+
+register_option crush.reconstruct.fallback : Bool := {
+  defValue := true
+  descr := "After certificate replay fails, try checked core-guided reconstruction. \
+            Set false with alethe or cpc to require replay and bypass pre-SMT proof \
+            shortcuts. This does not enable trusting an unreplayed certificate."
 }
 
 register_option crush.reconstruct.trustBvDecide : Bool := {
@@ -259,8 +260,8 @@ register_option crush.profile.machine : Bool := {
 register_option crush.premises : Bool := {
   defValue := false
   descr := "Use Lean's registered LibrarySuggestions engine to add relevant library \
-            theorems to bare `crush` calls. Explicit `[...]` lists remain strict \
-            restrictions and disable automatic premise selection."
+            theorems to `crush` calls. A hint list keeps premise selection; \
+            `crush only [...]` disables it, and `-foo` excludes one theorem."
 }
 
 register_option crush.premises.max : Nat := {
@@ -289,25 +290,52 @@ structure Config where
   autoUnfold     : Bool      := true
   preRuleSearch  : Bool      := false
   reconstruct    : ReconstructMode := .auto
+  reconstructFallback : Bool := true
   trustBvDecide  : Bool      := false
   trustNativeDecide : Bool   := false
   profile        : Bool      := false
   profileMachine : Bool      := false
   premises       : Bool      := false
   premiseMax     : Nat       := 32
+  /-- Translate `*`, `/` and `%` without a literal operand as uninterpreted functions.
+  Set internally for the abstracted query, a sound weakening of the original. -/
+  abstractNonlinear : Bool   := false
+  /-- Ask the solver for a verdict and core but no certificate. Set internally for the
+  solving queries; the certificate is requested afterwards for the core alone. -/
+  solveOnly : Bool := false
+  /-- Retained parser failure, checked before running proof automation. -/
+  optionError?   : Option String := none
   deriving Inhabited
 
-/-- Read the current option environment into a `Config`. -/
-def Config.ofOptions (opts : Options) : Config :=
+/-- Retain invalid values so pure configuration parsing cannot silently select a default. -/
+private def readEnumOption {α : Type} [KVMap.Value α]
+    (opts : Options) (opt : Lean.Option α) (choices : String) : α × Option String :=
+  match opts.find? opt.name with
+  | none => (opt.defValue, none)
+  | some raw =>
+    match KVMap.Value.ofDataValue? raw with
+    | some value => (value, none)
+    | none =>
+      (opt.defValue, some s!"crush: invalid value '{toString raw}' for option '{opt.name}'; expected {choices}")
+
+/-- Read options into a `Config`, retaining invalid enum values for `Config.validate`.
+`runCrush` validates the resulting configuration before attempting any proof, even
+when the parsed options differ from the ambient option environment. -/
+def Config.ofOptions (opts : Options) : Config := Id.run do
+  let (backend, backendError?) := readEnumOption opts crush.backend "z3, cvc5, bitwuzla, or none"
+  let (trustMode, trustError?) := readEnumOption opts crush.trust "trust, reconstruct, or reconstructOrTrust"
+  let (hoMode, hoError?) := readEnumOption opts crush.ho.mode "defunctionalize or native"
+  let (reconstruct, reconstructError?) := readEnumOption opts crush.reconstruct "auto, alethe, cpc, or core"
   let split (s : String) : Array String :=
     (s.splitOn " ").toArray.filterMap (fun w =>
       let w := w.trimAscii.toString
       if w.isEmpty then none else some w)
   let logicStr := crush.logic.get opts
-  { backend        := crush.backend.get opts
+  return {
+    backend        := backend
     timeout        := crush.timeout.get opts
-    trust          := crush.trust.get opts
-    hoMode         := crush.ho.mode.get opts
+    trust          := trustMode
+    hoMode         := hoMode
     monoFuel       := crush.mono.fuel.get opts
     monoRounds     := crush.mono.rounds.get opts
     monoCertify    := crush.mono.certify.get opts
@@ -319,12 +347,27 @@ def Config.ofOptions (opts : Options) : Config :=
     traceScript    := crush.trace.script.get opts
     autoUnfold     := crush.autoUnfold.get opts
     preRuleSearch  := crush.preReconstruct.ruleSearch.get opts
-    reconstruct    := crush.reconstruct.get opts
+    reconstruct    := reconstruct
+    reconstructFallback := crush.reconstruct.fallback.get opts
     trustBvDecide  := crush.reconstruct.trustBvDecide.get opts
     trustNativeDecide := crush.reconstruct.trustNativeDecide.get opts
     profile        := crush.profile.get opts
     profileMachine := crush.profile.machine.get opts
     premises       := crush.premises.get opts
-    premiseMax     := crush.premises.max.get opts }
+    premiseMax     := crush.premises.max.get opts
+    optionError?   := backendError?.orElse fun _ => trustError?.orElse fun _ =>
+      hoError?.orElse fun _ => reconstructError? }
+
+/-- Reject a configuration parsed from invalid options before it can authorize a proof. -/
+def Config.validate {m : Type → Type} [Monad m] [MonadError m] (cfg : Config) : m Unit := do
+  if let some error := cfg.optionError? then
+    throwError "{error}"
+
+/-- Parse and immediately validate options when a monadic entry point is convenient. -/
+def Config.ofOptionsChecked {m : Type → Type} [Monad m] [MonadError m]
+    (opts : Options) : m Config := do
+  let cfg := Config.ofOptions opts
+  cfg.validate
+  return cfg
 
 end Crush

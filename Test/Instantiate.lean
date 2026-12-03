@@ -432,4 +432,56 @@ theorem instances_do_not_strengthen (x : Int) :
     ∃ y, R x y ∧ ¬R x y := by
   crush [step]
 
+-- A pattern that mentions every binder is the trigger. Partial patterns, here the two
+-- reads, do not combine into instances at terms the facts never mention; with no
+-- instance, the weakened query is the one without the template.
+axiom bag : Int → Int
+axiom read : Int → Int → Int
+axiom swapAt : Int → Int → Int → Int
+axiom bagSwap : ∀ a i j, bag (swapAt a (read a i) (read a j)) = bag a
+
+run_meta do
+  let proof ← mkConstWithFreshMVarLevels ``bagSwap
+  let template : Fact :=
+    { prop := ← inferType proof, proof := some proof, descr := "bagSwap", instantiateTerms := true }
+  withLocalDeclD `a (mkConst ``Int) fun a => do
+    withLocalDeclD `i (mkConst ``Int) fun i => do
+      withLocalDeclD `j (mkConst ``Int) fun j => do
+        let readI ← mkAppM ``read #[a, i]
+        let readJ ← mkAppM ``read #[a, j]
+        let query : Fact :=
+          { prop := mkNot (← mkAppM ``LE.le #[readI, readJ]), proof := none
+            descr := "negated query", negated := true }
+        let config : Crush.Config := { instFuel := 16, instRounds := 3 }
+        let untriggered ← instantiateGroundFacts config #[template, query]
+        unless untriggered.generated == 0 && untriggered.groundFacts.any (·.size == 1) do
+          throwError "expected no instance and a query without the template, got \
+            {untriggered.generated} instance(s)"
+        let swapped ← mkAppM ``bag #[← mkAppM ``swapAt #[a, readI, readJ]]
+        let hypothesis : Fact :=
+          { prop := ← mkAppM ``Eq #[swapped, mkIntLit 0], proof := none, descr := "hypothesis" }
+        let triggered ← instantiateGroundFacts config #[template, query, hypothesis]
+        unless triggered.generated == 1 do
+          throwError "expected one instance at the swapped term, got {triggered.generated}"
+
 end GroundInstantiation
+
+/-! ## A failing simp set keeps the unsimplified instance
+
+Ground instantiation simplifies each new instance with the default simp set. A
+looping simp set must not abort `crush`: the instance is kept as generated. -/
+
+namespace LoopingSimp
+
+def lf (n : Nat) : Nat := n
+def lg (n : Nat) : Nat := n
+theorem lf_lg (n : Nat) : lf n = lg n := rfl
+theorem lg_lf (n : Nat) : lg n = lf n := rfl
+theorem lf_pos (n : Nat) : lf n + 1 > 0 := by omega
+
+example (a : Nat) : lf a + 1 > 0 := by crush [lf_pos]
+
+attribute [local simp] lf_lg lg_lf in
+example (a : Nat) : lf a + 1 > 0 := by crush [lf_pos]
+
+end LoopingSimp

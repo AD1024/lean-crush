@@ -8,6 +8,7 @@ section NandSelf
 set_option crush.backend "cvc5"
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 set_option crush.trace.script true
 set_option trace.crush.result true
 
@@ -17,9 +18,6 @@ theorem Nand_self (x : BitVec 4) : Nand x x = ~~~x := by
   crush
 
 #print axioms Nand_self
-
-set_option pp.all false in
-#print Nand_self
 
 end NandSelf
 
@@ -38,6 +36,7 @@ register_crush_replay term <<
 set_option crush.backend "cvc5"
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 set_option trace.crush.result true
 set_option crush.trace.script true
 
@@ -50,8 +49,6 @@ theorem computes_mask
   crush
 
 #print axioms computes_mask
-set_option pp.all false in
-#print computes_mask
 end ComputeMask
 
 namespace AletheResolutionExample
@@ -118,13 +115,12 @@ theorem resolution_from_certificate (p q r : Prop)
 set_option crush.backend "cvc5"
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 
 set_option trace.crush.result true in
 theorem resolution_via_crush (p q r : Prop)
     (h0 : p ∨ q) (h1 : ¬p ∨ r) : q ∨ r := by
   crush
-
-#print resolution_via_crush
 
 #print axioms certificate_refutation
 #print axioms resolution_from_certificate

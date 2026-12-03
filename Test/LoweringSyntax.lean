@@ -109,7 +109,7 @@ private def handlerResult (head : Name) (expression : Expr) :
 run_meta do
   checkTerm (mkApp (mkConst ``bumpPure) (mkIntLit 2)) "(+ 2 5)"
   checkTerm (mkApp (mkConst ``bumpDo) (mkIntLit 2)) "(+ 2 6)"
-  checkTerm (mkApp2 (mkConst ``typed [.zero]) (mkConst ``Int) (mkIntLit 2)) "2"
+  checkTerm (mkApp2 (mkConst ``typed) (mkConst ``Int) (mkIntLit 2)) "2"
   checkTerm (mkApp2 (mkConst ``nested) (mkNatLit 2)
     (mkApp (mkConst ``Nat.succ) (mkNatLit 3))) "(+ 2 (+ 3 1))"
   -- Wrong arity and a late nested mismatch both decline before translating x.
@@ -119,9 +119,92 @@ run_meta do
     unless result.isNone && state.commands.isEmpty do
       throwError "a mismatched pattern was accepted or emitted commands"
   let (result, state) ← handlerResult ``guardedType <|
-    mkApp2 (mkConst ``guardedType [.zero]) (mkConst ``Bool) (mkConst ``Bool.true)
+    mkApp2 (mkConst ``guardedType) (mkConst ``Bool) (mkConst ``Bool.true)
   unless result.isNone && state.commands.isEmpty do
     throwError "a mismatched type was accepted or emitted commands"
+
+/-- `let v₁ := n + n; …; let v_d := v_{d-1} + v_{d-1}; let w := n.succ; body v_d w`. -/
+private def doublings (n : Expr) (depth : Nat) (body : Expr → Expr → MetaM Expr) : MetaM Expr :=
+  go depth n #[]
+where
+  go : Nat → Expr → Array Expr → MetaM Expr
+    | 0, v, lets =>
+      withLetDecl `w (mkConst ``Nat) (mkApp (mkConst ``Nat.succ) n) fun w => do
+        mkLetFVars (lets.push w) (← body v w)
+    | remaining + 1, v, lets => do
+      withLetDecl (.mkSimple s!"v{lets.size + 1}") (mkConst ``Nat) (← mkAppM ``HAdd.hAdd #[v, v])
+        fun v' => go remaining v' (lets.push v')
+
+/-- `lower v w + v + w`. -/
+private def sumWith (lower : Expr → Expr → Expr) (v w : Expr) : MetaM Expr := do
+  mkAppM ``HAdd.hAdd #[← mkAppM ``HAdd.hAdd #[lower v w, v], w]
+
+/-- The number of SMT additions in `e`'s translation, with its declarations and axioms. -/
+private def additions (e : Expr) : MetaM (Nat × String) := do
+  let (term, state) ← TranslateM.run {} (emitTerm e)
+  let output := toString term ++ String.intercalate "\n" (state.commands.toList.map toString)
+  return ((output.splitOn "(+ ").length - 1, output)
+
+-- A lowering that opens one shared `let` keeps the others as SMT `let` references, so the
+-- query grows linearly with the number of doublings.
+run_meta do
+  withLocalDeclD `n (mkConst ``Nat) fun n => do
+    let mut sizes := #[]
+    for depth in [6, 12] do
+      let (size, output) ← additions (← doublings n depth (sumWith (mkApp2 (mkConst ``nested))))
+      -- The `depth`-th `let` binds `v{depth}`.
+      let names := (output.splitOn "(let ((").drop 1 |>.map fun s => (s.takeWhile (· != ' ')).toString
+      let some vDepth := names[depth - 1]? | throwError "missing `let` bindings: {output}"
+      unless (output.splitOn s!"(+ {vDepth} (+ n_").length == 2 do
+        throwError "the lowering did not receive `v{depth}` as its `let` variable: {output}"
+      sizes := sizes.push size
+    unless sizes == #[sizes[0]!, sizes[0]! + 6] do
+      throwError "additions grew nonlinearly with the doublings: {sizes}"
+
+def nestedHand (x y : Nat) : Nat := x + y
+
+@[crush_lower nestedHand]
+def lowerNestedHand : LoweringHandler := fun ctx => do
+  let #[x, y] := ctx.args | return none
+  unless y.isAppOfArity ``Nat.succ 1 do return none
+  return some (smt| (+ $(← ctx.emitTerm x) (+ $(← ctx.emitTerm y.appArg!) 1)))
+
+-- In a closure body, a handwritten or generated lowering that needs the captured `w`
+-- substitutes `w` alone: the doublings stay shared.
+run_meta do
+  withLocalDeclD `n (mkConst ``Nat) fun n => do
+    for lowering in [``nestedHand, ``nested] do
+      let mut sizes := #[]
+      for depth in [6, 12] do
+        let closure (v w : Expr) : MetaM Expr := withLocalDeclD `x (mkConst ``Nat) fun x => do
+          let lower (v w : Expr) := mkApp2 (mkConst lowering) (mkApp2 (mkConst ``Nat.add) v x) w
+          mkLambdaFVars #[x] (← sumWith lower v w)
+        let (size, output) ← additions (← doublings n depth closure)
+        -- An application the lowering declined would be an uninterpreted symbol.
+        if (output.splitOn lowering.getString!).length > 1 then
+          throwError "`{lowering}` did not fire in the closure: {output}"
+        sizes := sizes.push size
+      unless sizes == #[sizes[0]!, sizes[0]! + 6] do
+        throwError "`{lowering}` in a closure grew nonlinearly with the doublings: {sizes}"
+
+-- A lowering in a closure body that needs a captured `let` value substitutes the binding;
+-- the rebuilt closure captures `n` and binds it in its defining axiom.
+theorem loweringInClosure :
+    (∀ n : Nat, let v := Nat.succ n; (fun x : Nat => nested x v) = (fun x => nested x v + 0))
+      ∧ True := by
+  crush
+
+-- A captured `let` whose value the lowering declines stays shared.
+run_meta do
+  let goal ← withLocalDeclD `n (mkConst ``Nat) fun n => do
+    withLetDecl `v (mkConst ``Nat) (← mkAppM ``HAdd.hAdd #[n, mkNatLit 1]) fun v => do
+      let lam (extra : Bool) := withLocalDeclD `x (mkConst ``Nat) fun x => do
+        let app := mkApp2 (mkConst ``nested) x v
+        mkLambdaFVars #[x] (← if extra then mkAppM ``HAdd.hAdd #[app, mkNatLit 0] else pure app)
+      mkForallFVars #[n] (← mkLetFVars #[v] (← mkEq (← lam false) (← lam true)))
+  let (term, _) ← TranslateM.run {} (emitTerm goal)
+  unless ((toString term).splitOn "(let ((let_").length > 1 do
+    throwError "the declined `let` was substituted: {term}"
 
 -- Same-priority registration names must not collide, and open namespaces resolve
 -- constants at registration rather than at the eventual tactic call.
@@ -233,6 +316,7 @@ example (x : Int) : bad x = x + 1 := by crush
 set_option crush.backend "cvc5" in
 set_option crush.trust "reconstruct" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem checkedLowering (x : Int) : bumpDo x = x + 6 := by crush
 
 /-- info: 'LoweringSyntaxTest.checkedLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -240,3 +324,18 @@ theorem checkedLowering (x : Int) : bumpDo x = x + 6 := by crush
 #print axioms checkedLowering
 
 end LoweringSyntaxTest
+
+/-! ## Extensions may emit n-ary SMT-LIB operators -/
+
+namespace NaryLowering
+
+def add3 (x y z : Int) : Int := x + y + z
+
+open Crush in
+register_lowering term <<
+  (add3 (term x) (term y) (term z)) => (smt| (+ $x $y $z))
+>>
+
+theorem nary_lowering (x y z : Int) : add3 x y z = x + y + z := by crush
+
+end NaryLowering

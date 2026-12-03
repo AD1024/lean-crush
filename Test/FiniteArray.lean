@@ -197,7 +197,7 @@ def finiteArrayTestSortOverride : SortHandler := fun ctx => do
   let .const ``Array _ := ctx.fn | return none
   let #[elem] := ctx.args | return none
   unless (← Lean.Meta.whnf elem).isConstOf ``Int do return none
-  return some (.app (.symb "Int") #[])
+  return some (.full (.app (.symb "Int") #[]))
 
 theorem finiteArray_sort_override_congruence
     (left right : Array Int) (h : left = right) :

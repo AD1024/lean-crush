@@ -3,33 +3,20 @@ import Lean.Meta.Sym
 import Crush.Frontend.Config
 import Crush.Frontend.Collect
 import Crush.Translation.Pattern
-
-open Lean Meta
+import Crush.Util.Budget
 
 /-!
 # Proof-producing ground term instantiation
 
-SMT E-matching only instantiates a quantified fact after a matching ground term
-already exists. This misses common forward chains where one lemma creates the term
-that triggers the next:
-
-```
-step : ∀ x, R x (next x)
-lift : ∀ x y, R x y → P (witness y)
-```
-
-This pass generates bounded ground instances of explicit hints and selected library
-premises before translation. Pattern matches are preferred: a generated `R a (next
-a)` fact directly determines the `x := a, y := next a` instance of `lift`. If no
-pattern matches yet, ground query terms seed triggerless lemmas such as `step`.
-
-Every generated proposition is obtained by applying the original Lean proof term.
-The pass therefore adds only logical consequences of user-supplied facts. A
-ground-first query may omit instantiated universal templates to prevent SMT
-E-matching from recreating unbounded term growth. The complete fallback always
-retains every original fact: finitely many ground instances cannot replace a
-universal fact when proving a quantified goal.
+Generate bounded ground instances from explicit hints and selected library premises.
+Application-pattern matches guide substitutions; ground query terms seed lemmas
+without matching triggers. Every instance applies its original Lean proof, so the
+pass adds only consequences of supplied facts.
+A ground-first query may omit universal templates to limit SMT instantiation, but
+only unsat is conclusive: the complete fallback retains the original quantified facts.
 -/
+
+open Lean Meta
 
 namespace Crush
 
@@ -43,7 +30,7 @@ private def preprocessExprS (e : Expr) : Sym.SymM Expr := do
 /-- Result and diagnostics for bounded ground instantiation. -/
 structure InstantiationReport where
   facts       : Array Fact := #[]
-  /-- A soundly weakened first query containing generated instances but omitting
+  /-- A soundly weakened first query containing generated instances, if any, but omitting
   their quantified templates. This is offered only after reaching a fixpoint:
   a truncated instance set is unlikely to prove the goal and can consume the
   full solver timeout before the complete `facts` query is tried. If this query
@@ -309,6 +296,12 @@ private partial def derivePatternSubstitutions (ty : Expr)
       Sym.SymM (Array Pattern.Substitution) := do
     if binders.isEmpty then return #[]
     let patterns ← collectGroundPatterns openedTy binders
+    -- A pattern that mentions every binder is a trigger on its own. Partial patterns are
+    -- combined only for a template without one: their combinations instantiate it at
+    -- terms the query does not contain.
+    let complete := patterns.filter fun pattern =>
+      binders.all fun binder => Pattern.containsBinder pattern #[binder]
+    let patterns := if complete.isEmpty then patterns else complete
     let empty := Array.replicate binders.size none
     let limit := max budget (binders.size * budget)
     let mut evidence : Array Pattern.PartialSubstitution := #[]
@@ -422,8 +415,8 @@ with any usable pattern evidence does not also take the Cartesian fallback, whic
 keeps the pass focused. Trigger occurrences carry their producing templates as
 provenance, so a template cannot feed itself directly or through a cycle and grow
 terms such as `x`, `next x`, `next (next x)`, ... until the budget is consumed. -/
-private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact) :
-    Sym.SymM InstantiationReport := do
+private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact)
+    (excluded : Array Name) : Sym.SymM InstantiationReport := do
   if cfg.instFuel == 0 || cfg.instRounds == 0 then return { facts }
   let mut templates : Array Fact := #[]
   let mut templateSources : Array Nat := #[]
@@ -437,8 +430,12 @@ private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact) :
         templates := templates.push { fact with prop }
         templateSources := templateSources.push sourceIndex
   if templates.isEmpty then return { facts }
+  -- Constants excluded with `-name` leave the default simp set, in both directions.
+  let simpTheorems := excluded.foldl (init := ← getSimpTheorems) fun theorems name =>
+    (theorems.eraseCore (.decl name (inv := false))).eraseCore (.decl name (inv := true))
   let simpContext ← Simp.mkContext
-    (simpTheorems := #[← getSimpTheorems])
+    (config := { maxSteps := localSimpMaxSteps })
+    (simpTheorems := #[simpTheorems])
     (congrTheorems := ← getSimpCongrTheorems)
   let env ← getEnv
   let templateProps : Std.HashSet Expr :=
@@ -476,11 +473,13 @@ private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact) :
   let addInstance (templateIndex : Nat) (template : Fact) (proof prop : Expr)
       (origins : Array Nat) : Sym.SymM Bool := do
     let prop ← preprocessExprS prop
-    let (simpResult, _) ← simp prop simpContext
+    -- Simplification is optional: a failing or looping simp set keeps the instance.
+    let simplified? ← withLocalBudget (simp prop simpContext)
     let (proof, prop) ←
-      match simpResult.proof? with
+      match simplified? with
       | none => pure (proof, prop)
-      | some _ =>
+      | some (simpResult, _) =>
+        if simpResult.proof?.isNone then pure (proof, prop) else
         let simplified ← preprocessExprS simpResult.expr
         let originalConstructors := collectGroundConstructors env prop
         let simplifiedConstructors := collectGroundConstructors env simplified
@@ -551,8 +550,10 @@ private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact) :
   let exhausted ← exhausted.get
   let generatedFacts ← generatedFacts.get
   let result := facts ++ generatedFacts
+  -- With no instance, the weakened query is the one without the templates: nothing in the
+  -- facts triggers them.
   let groundFacts ←
-    if exhausted || generatedFacts.isEmpty then
+    if exhausted then
       pure none
     else
       let templateSourceSet :=
@@ -571,8 +572,8 @@ private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact) :
 /-- Run the complete pass in one symbolic-computation session. `SymM` caches
 type inference and restricted definitional equality by shared-expression
 identity, which are the dominant repeated operations in ground matching. -/
-def instantiateGroundFacts (cfg : Config) (facts : Array Fact) :
-    MetaM InstantiationReport :=
-  Sym.SymM.run (instantiateGroundFactsS cfg facts)
+def instantiateGroundFacts (cfg : Config) (facts : Array Fact)
+    (excluded : Array Name := #[]) : MetaM InstantiationReport :=
+  Sym.SymM.run (instantiateGroundFactsS cfg facts excluded)
 
 end Crush

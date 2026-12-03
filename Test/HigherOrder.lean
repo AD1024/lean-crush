@@ -79,6 +79,10 @@ it and `unsat` with it — verified directly against z3. -/
 
 theorem ho_funext (f g : Int → Int) (h : ∀ x, f x = g x) : f = g := by crush
 
+-- A goal that is itself an equation between functions is opened by `funext` before
+-- translation; for a hypothesis about function values the axiom does the work.
+theorem ho_funext_contrapositive (f g : Int → Int) (h : f ≠ g) : ∃ x, f x ≠ g x := by crush
+
 -- The `Nat` shape needs the well-formedness guards on the arrow encoding: the axiom's
 -- pointwise binders range over `Int`, where two `Nat` functions need not agree, and the
 -- hypothesis only constrains them at nonnegative arguments.
@@ -163,13 +167,18 @@ theorem native_ho_except_bind_translation {alpha beta epsilon}
 
 /-! ## The higher-order proofs are kernel-checked, not trusted
 
-`ho_funext` is the function-equality shape that needs `funext` to reconstruct. Its
-axiom set is the standard-library trio, with **no `crushSorry`** — so the solver and
-the encoding are outside the trusted base; the kernel re-checked the proof. -/
+`ho_funext` is the function-equality shape that needs `funext`. Its axioms are `funext`'s
+own, and `ho_funext_contrapositive`'s the standard-library trio, with **no `crushSorry`**
+— so the solver and the encoding are outside the trusted base; the kernel re-checked the
+proofs. -/
 
-/-- info: 'ho_funext' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'ho_funext' depends on axioms: [Quot.sound] -/
 #guard_msgs in
 #print axioms ho_funext
+
+/-- info: 'ho_funext_contrapositive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ho_funext_contrapositive
 
 /-! ## Negative cases — must be REJECTED
 
@@ -210,3 +219,82 @@ theorem must_reject_partial_info (g : (Int → Int) → Int) (h : g (fun x => x)
 theorem must_reject_capture_conflate (g : (Int → Int) → Int)
     (h : ∀ (f : Int → Int), g f = f 0) (n m : Int) :
     g (fun x => x + n) = g (fun x => x + m) := by crush
+
+/-! ## Lambdas with fewer binders than their arity
+
+`fun x => g (x + 1)` at `Int → Int → Int` has one syntactic binder. Its binder takes
+the first fresh variable, and the body is applied to the rest. -/
+
+section EtaReducedLambda
+
+set_option crush.timeout 10
+
+theorem eta_reduced_lambda (g : Int → Int → Int) (F : (Int → Int → Int) → Int) (a : Int)
+    (h : F (fun x => g (x + 1)) = a) : a = F (fun x => g (x + 1)) := by
+  crush
+
+set_option crush.backend "cvc5" in
+set_option crush.ho.mode "native" in
+theorem eta_reduced_lambda_native (g : Int → Int → Int) (F : (Int → Int → Int) → Int)
+    (a : Int) (h : F (fun x => g (x + 1)) = a) : a = F (fun x => g (x + 1)) := by
+  crush
+
+-- The emitted script is sort-correct even without a solver.
+set_option crush.backend "none" in
+theorem eta_reduced_lambda_script (g : Int → Int → Int) (F : (Int → Int → Int) → Int)
+    (a : Int) (h : F (fun x => g (x + 1)) = a) : a = F (fun x => g (x + 1)) := by
+  crush
+  exact h.symm
+
+theorem eta_reduced_lambda_arity3 (g : Int → Int → Int → Int)
+    (F : (Int → Int → Int → Int) → Int) (a : Int)
+    (h : F (fun x => g (x + 1)) = a) : a = F (fun x => g (x + 1)) := by
+  crush
+
+-- The closure denotes `fun x y => g (x + 1) y`, not a function of its last argument.
+theorem eta_reduced_lambda_meaning (g : Int → Int → Int) (F : (Int → Int → Int) → Int)
+    (h : ∀ k : Int → Int → Int, k 0 5 = g 1 5 → F k = 7) :
+    F (fun x => g (x + 1)) = 7 := by
+  crush
+
+/-- error: crush: could not prove the goal -/
+#guard_msgs(error, substring := true) in
+theorem must_reject_eta_reduced_swap (g : Int → Int → Int) (F : (Int → Int → Int) → Int)
+    (h : ∀ k : Int → Int → Int, k 0 5 = g 6 0 → F k = 7) :
+    F (fun x => g (x + 1)) = 7 := by
+  crush
+
+open Lean Elab Term Meta in
+/-- `fun x => (fun y => g (x + 1) y)` with metadata between the two binders. -/
+elab "mdata_lambda% " g:term : term => do
+  let g ← elabTerm g (some (← mkArrow (mkConst ``Int) (← mkArrow (mkConst ``Int) (mkConst ``Int))))
+  withLocalDeclD `x (mkConst ``Int) fun x => do
+    let inner ← withLocalDeclD `y (mkConst ``Int) fun y => do
+      mkLambdaFVars #[y] (mkApp2 g (← mkAppM ``HAdd.hAdd #[x, mkIntLit 1]) y)
+    mkLambdaFVars #[x] (mkMData {} inner)
+
+theorem eta_mdata_between_binders (g : Int → Int → Int) (F : (Int → Int → Int) → Int)
+    (h : ∀ k : Int → Int → Int, k 0 5 = g 1 5 → F k = 7) :
+    F (mdata_lambda% g) = 7 := by
+  crush
+
+end EtaReducedLambda
+
+/-! An equation between functions in the goal is opened by extensionality before
+translation, so the solver compares applications instead of function values. -/
+namespace FunctionEquationGoal
+
+theorem predicates (p q : Nat → Prop) (h : ∀ x, p x ↔ q x) : p = q := by crush
+
+/-- Church numerals: `3 * (2 + (3 + 3)) = 3 * (2 * (2 + 2))`. -/
+theorem church_tower {α : Type}
+    (add mul : ((α → α) → (α → α)) → ((α → α) → (α → α)) → ((α → α) → (α → α)))
+    (hadd : ∀ x y f n, add x y f n = (x f) ((y f) n))
+    (hmul : ∀ x y f, mul x y f = x (y f))
+    (two three : (α → α) → (α → α))
+    (htwo : ∀ f x, two f x = f (f x))
+    (hthree : ∀ f x, three f x = f (f (f x))) :
+    mul three (add two (add three three)) = mul three (mul two (add two two)) := by
+  crush [hadd, hmul, htwo, hthree]
+
+end FunctionEquationGoal

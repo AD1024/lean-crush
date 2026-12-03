@@ -79,7 +79,11 @@ def succHandler : TranslationHandler := fun ctx => do
 
 -- Sugar handlers.
 crush_map Nat.add => "+"
-crush_map_sort Nat => "Int"
+/-- Represents exactly the SMT integers. -/
+structure SmokeInt where
+  value : Int
+
+crush_map_sort SmokeInt => "Int"
 
 -- The attribute-registered and sugar-registered term handlers are present, and
 -- `crush_map_sort` uses the independent sort-handler registry.
@@ -125,12 +129,14 @@ crush_map_sort Nat => "Int"
       derived == repeated && derived != distinct do
     throwError "derived SMT symbol allocation was colliding or unstable"
 
-opaque modelLabelProbe : Prop → Nat
+-- Erased type arguments specialize one Lean name into several SMT symbols.
+-- Propositions are value arguments, so they must not be used as this fixture.
+opaque modelLabelProbe : Type → Nat
 
 /-- error: crush: could not prove the goal — the solver found a model:
     modelLabelProbe [modelLabelProbe_ -/
 #guard_msgs(error, substring := true) in
-example (p q : Prop) : modelLabelProbe p = modelLabelProbe q := by
+example (p q : Type) : modelLabelProbe p = modelLabelProbe q := by
   crush
 
 -- Structural symbol keys distinguish universe levels even when pretty-printing
@@ -193,6 +199,18 @@ example (p q : Prop) : modelLabelProbe p = modelLabelProbe q := by
         throwError "a refused command was not reported alongside `unknown`"
       IO.println "z3 refusal round-trip: reported with `unknown` ✓"
     | .unsat .. => throwError "a refused command produced an `unsat` verdict"
+
+-- A verdict-only query (the weakened ground query) returns `sat` without a model.
+#eval show Lean.MetaM Unit from do
+  let cfg : Config := { backend := .z3, timeout := 5 }
+  if !(← Solver.backendAvailable cfg.backend) then
+    IO.println "z3: not installed; skipping verdict-only round-trip"
+  else
+    match ← Solver.runQuery cfg #[.declFun "a" #[] (.app (.symb "Int") #[]),
+        .assert (smt| (> a 0))] (getModel := false) with
+    | .sat model _ =>
+      unless model.isEmpty do throwError "a verdict-only query read the model"
+    | _ => throwError "a verdict-only satisfiable query did not return `sat`"
 
 -- Live solver round-trip (skips gracefully if z3 is absent).
 #eval show Lean.MetaM Unit from do

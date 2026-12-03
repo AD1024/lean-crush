@@ -1,8 +1,8 @@
 import Crush
 
 /-!
-Tests for Alethe proof replay (`Crush/Solver/AletheReplay.lean`), whose module comment has
-the design; these tests pin its two observable properties.
+Tests for Alethe proof replay through `Crush/Solver/Replay/Engine.lean`.
+These tests pin its two observable properties.
 
 1. **Payoff.** The goals below were measured (2026-08-06) to be exactly the class replay is
    for: cvc5 returns a hole-free proof and the finisher ladder *fails*, so before replay
@@ -21,6 +21,7 @@ set_option crush.timeout 20
 -- (which closes on the solver's word without consulting a certificate). Every section
 -- below therefore asks for `reconstruct` explicitly.
 set_option crush.trust "reconstruct"
+set_option crush.reconstruct "alethe"
 
 /-! ## Goals the finisher ladder cannot reconstruct, but replay can
 
@@ -54,10 +55,9 @@ end Payoff
 
 /-! ## Harder cases, with the ladder switched off
 
-Everything below runs under `crush.reconstruct "alethe"`, which removes the finisher-ladder
-fallback. That matters for a test: under the default `auto` a goal can pass because the
-ladder quietly rescued it, so these would not actually be exercising replay. Here a passing
-theorem *is* a replayed certificate, and each is kernel-checked.
+Everything below selects `crush.reconstruct "alethe"` and disables
+`crush.reconstruct.fallback`. A passing theorem must therefore come from a
+kernel-checked replayed certificate.
 
 Scaled up along the two axes that make a certificate long — chain depth and boolean
 branching — since replay's whole claim is that step count is not the obstacle. -/
@@ -67,6 +67,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 
 /-- A five-variable pigeonhole: ten disjuncts, so the case analysis is substantially wider
 than `bool_pigeonhole`'s six. -/
@@ -131,6 +132,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 
 theorem string_append_fresh (x : String) : x ++ "'" ++ "'" ≠ x := by crush
 
@@ -160,6 +162,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 10000
 
@@ -205,6 +208,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 10000
 
@@ -377,8 +381,25 @@ theorem alethe_distinct (x y z : Int)
     x ≠ z := by
   crush
 
+-- Bit-blasted `extract` and `concat` steps over nested product bits.
+theorem alethe_bitvec_masked_product (x y : BitVec 3) :
+    (x * y) &&& 1 = (x &&& 1) * (y &&& 1) := by
+  crush
+
+-- A `trans` step whose premises state the carrier `BitVec 3` in different forms.
+theorem alethe_bitvec_xor_and_sum (x y : BitVec 3) :
+    (x ^^^ y) + 2#3 * (x &&& y) = x + y := by
+  crush
+
+-- A carry chain: `Prop`-level xor steps and wide clauses. (The 64-bit version also
+-- replays, in minutes.)
+theorem alethe_bitvec_sum_16 (x y : BitVec 16) (h : x + y = 0#16) : y + x = 0#16 := by
+  crush
+
+
 #eval show Lean.CoreM Unit from do
   for theoremName in [``alethe_bitvec_negation, ``alethe_bitvec_bitwise,
+      ``alethe_bitvec_masked_product, ``alethe_bitvec_xor_and_sum, ``alethe_bitvec_sum_16,
       ``alethe_bitvec_unsigned_division, ``alethe_bitvec_unsigned_remainder,
       ``alethe_bitvec_signed_division, ``alethe_bitvec_signed_remainder,
       ``alethe_bitvec_unsigned_order, ``alethe_bitvec_signed_order,
@@ -400,6 +421,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 10000
 
@@ -439,6 +461,7 @@ section Declines
 set_option crush.backend "cvc5"
 set_option crush.timeout 20
 set_option crush.trust "reconstruct"
+set_option crush.reconstruct "alethe"
 
 inductive Three where | a | b | c
 
@@ -464,6 +487,25 @@ theorem forall_inst_falls_back (f : Int → Int) (h : ∀ x, f x = 0) : f 5 = 0 
 #guard_msgs in
 #print axioms forall_inst_falls_back
 
+-- Replaying this 32-bit sum's certificate is slow. Replay gets three quarters of the
+-- heartbeats, so the finisher ladder still proves the goal with the rest.
+theorem bitvec_sum_budget_falls_back (x y : BitVec 32) (h : x + y = 0#32) :
+    y + x = 0#32 := by
+  crush
+
+/-- info: 'bitvec_sum_budget_falls_back' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms bitvec_sum_budget_falls_back
+
+-- At 16 bits replay and its kernel check fit in replay's share of the heartbeats.
+-- Heartbeat counts are deterministic, but a change to replay can move them.
+/-- [crush.result] alethe replay: succeeded -/
+#guard_msgs(trace, substring := true) in
+set_option trace.crush.result true in
+theorem bitvec_sum_16_replays (x y : BitVec 16) (h : x + y = 0#16) :
+    y + x = 0#16 := by
+  crush
+
 end Declines
 
 /-! ## Cases where cvc5 emits no Alethe certificate
@@ -479,6 +521,7 @@ set_option crush.backend "cvc5"
 set_option crush.timeout 30
 set_option crush.trust "reconstruct"
 set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
 
 /-- error: crush: cvc5 did not emit an Alethe certificate -/
 #guard_msgs(error, substring := true) in
@@ -511,9 +554,9 @@ end NoCertificate
 /-! ## Choosing a path with `crush.reconstruct`
 
 z3 emits no Alethe proof, so the ladder does the work there and the same goals close either
-way. `crush.reconstruct core` selects the ladder explicitly, and `alethe` selects
-certificate replay with no fallback — so a goal only the ladder can close *fails* under it,
-which is what makes the two paths independently testable. -/
+way. `crush.reconstruct core` selects the ladder explicitly. Selecting `alethe` and
+disabling `crush.reconstruct.fallback` isolates certificate replay, so the two paths
+can be tested independently. -/
 
 section Toggle
 set_option crush.timeout 20
@@ -522,6 +565,7 @@ set_option crush.trust "reconstruct"
 /-- error: crush: `crush.reconstruct alethe` requires the cvc5 backend -/
 #guard_msgs(error, substring := true) in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 example (x : Int) : x = x := by
   crush
 
@@ -539,11 +583,12 @@ theorem core_only (x y : Int) (h1 : x = y) (h2 : y = 3) : x = 3 := by crush
 #guard_msgs in
 #print axioms core_only
 
--- `alethe`: certificate only. The pigeonhole needs replay, so it still closes here — and
--- being kernel-checked under `alethe` proves replay itself did the work, with no ladder to
+-- With fallback disabled, a kernel-checked result must come from certificate replay.
+-- The pigeonhole needs replay, so it still closes here, with no ladder to
 -- fall back on.
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem alethe_only (p q r s : Bool) :
     p = q ∨ p = r ∨ p = s ∨ q = r ∨ q = s ∨ r = s := by crush
 /-- info: 'alethe_only' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -555,6 +600,7 @@ theorem alethe_only (p q r s : Bool) :
 -- a contradictory one — cannot contribute, and replay still produces a checked proof.
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem alethe_restricted_hints (p q r s : Bool) (n : Int)
     (unrelated1 : n = 0) (unrelated2 : n = 1) (unrelated3 : n > 5) :
     p = q ∨ p = r ∨ p = s ∨ q = r ∨ q = s ∨ r = s := by crush []
@@ -565,6 +611,7 @@ theorem alethe_restricted_hints (p q r s : Bool) (n : Int)
 -- This application chain is also replayable with the ladder disabled.
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem alethe_only_function_chain (f g h : Int → Int) (a : Int)
     (h1 : f a = g a) (h2 : g a = h a) (h3 : h a = 7) : f a = 7 := by
   crush
@@ -628,3 +675,74 @@ theorem trusted_native_decide (a b : BitVec 8) :
     throwError "trusted native reconstruction used an unintended trust path"
 
 end TrustedNativeDecide
+
+
+/-! ## Valid steps that replay used to decline
+
+Each theorem below declined before; the check after the section confirms that none uses
+the trust axiom. -/
+
+section DeclinedSteps
+set_option crush.backend "cvc5"
+set_option crush.trust "reconstruct"
+set_option crush.reconstruct "alethe"
+set_option crush.timeout 20
+
+-- `subproof`, `bind` and `sko_*` are discharged structurally.
+theorem alethe_subproof_bind_sko (r : Int → Int → Prop) (h : ∀ x, ∃ y, r x y)
+    (h2 : ∀ x y, r x y → r y x) : ∃ a, r a 0 := by crush
+
+-- Decoding fuel is charged only for `:named` expansion, not term nesting.
+theorem alethe_deep70 (f : Int → Int) (a : Int) (h : f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) = 0) :
+    f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) + 1 = 1 := by crush
+theorem alethe_deep200 (f : Int → Int) (a : Int) (h : f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) = 0) :
+    f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (f (a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) + 1 = 1 := by crush
+
+-- String literals are unescaped in one pass.
+theorem alethe_string_accent (x y : String) (h : x = "é") (h2 : y = x ++ "b") :
+    y = "éb" := by crush
+theorem alethe_string_backslash (x y : String) (h : x = "\\") (h2 : y = x ++ "b") :
+    y = "\\b" := by crush
+theorem alethe_string_escape_text (x y : String) (h : x = "\\u{41}") (h2 : y = x ++ "b") :
+    y = "\\u{41}b" := by crush
+
+-- `choice` over a type without a `Nonempty` instance uses inhabitation evidence
+-- from the facts (here `¬ ∀ x, q x`).
+theorem alethe_choice_evidence (α : Type) (p q : α → Prop) (h : ∀ x, p x → q x)
+    (h2 : ¬ ∀ x, q x) : ¬ ∀ x, p x := by crush
+theorem alethe_choice_instance (α : Type) [Inhabited α] (p q : α → Prop)
+    (h : ∀ x, p x → q x) (h2 : ¬ ∀ x, q x) : ¬ ∀ x, p x := by crush
+
+end DeclinedSteps
+
+open Lean Meta Crush Crush.Alethe in
+run_meta do
+  for name in [``alethe_subproof_bind_sko, ``alethe_deep70, ``alethe_deep200,
+      ``alethe_string_accent, ``alethe_string_backslash, ``alethe_string_escape_text,
+      ``alethe_choice_evidence, ``alethe_choice_instance] do
+    if (← collectAxioms name).contains ``Crush.crushSorry then
+      throwError "`{name}` was closed with the trust axiom"
+
+-- The string decoder handles both escape forms and leaves other backslashes alone.
+open Crush.Alethe in
+#eval show IO Unit from do
+  for (raw, expected) in [("\\u{e9}", "é"), ("\\u{5c}u{41}", "\\u{41}"), ("\\u0041", "A"),
+      ("\\u{1F600}", "😀"), ("a\\b", "a\\b"), ("\\u{}", "\\u{}"), ("\\u{123456}", "\\u{123456}"),
+      ("\\u12", "\\u12")] do
+    unless decodeSmtString raw == expected do
+      throw <| IO.userError s!"decodeSmtString {raw} = {decodeSmtString raw}, expected {expected}"
+
+-- Anchor arguments lose their annotations; `collectNamed` still sees the names.
+open Crush Crush.Alethe in
+#eval show IO Unit from do
+  let certificate := "unsat\n(\n(anchor :step t1 :args ((:= (x Int) (! (+ y 1) :named @sk))))\n\
+    (step t1.t0 (cl (= x x)) :rule refl)\n(step t1 (cl (= x x)) :rule bind)\n)"
+  let some parsed := parseProof certificate
+    | throw <| IO.userError "could not parse the anchor certificate"
+  let some (Crush.Replay.Command.anchor _ args) := parsed.commands[0]?
+    | throw <| IO.userError "the first command is not an anchor"
+  if toString (SMT.Sexp.list args) |>.contains "!" then
+    throw <| IO.userError s!"anchor arguments kept an annotation: {SMT.Sexp.list args}"
+  let named := (SMT.parseSexps certificate).foldl (fun acc s => collectNamed s acc) {}
+  unless named.contains "@sk" do
+    throw <| IO.userError "the anchor's `:named` binding was lost"

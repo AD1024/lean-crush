@@ -2,19 +2,18 @@ import Crush.Translation.Attr
 import Crush.Translation.Theories
 import Crush.Translation.Translate
 import Crush.SMT.Quote
-open Lean Meta
 
 /-!
 # Default head-indexed SMT lowerings
 
-Encodings in this module use the same public `@[crush_lower target]` API available to
-downstream users. They are kept out of the structural translator so support for library
-constants can grow without extending its central pattern match.
-
-Each lowering is exact for Lean's semantics and declines applications it cannot identify
-soundly. In particular, overloaded operations check their type and canonical typeclass
-instance; an explicitly supplied custom instance remains uninterpreted.
+Built-in library encodings use the public lowering API. Each handler validates its
+application, carrier representation, and required canonical dictionary before
+assigning SMT semantics; unsupported applications defer to ordinary translation.
+The section contracts record where decision, string, and finite-array representations
+need more than a direct operator mapping.
 -/
+
+open Lean Meta
 
 namespace Crush.DefaultLowerings
 
@@ -22,14 +21,11 @@ open Crush SMT
 
 /-! ## Decisions and dependent decision procedures
 
-`Decidable p` is a subsingleton, but mapping it directly to SMT `Bool` would be
-unsound for quantifiers: SMT would add a second value that Lean's type does not
-have. All decision values and dependent functions ending in `Decidable` therefore
-share a singleton SMT sort. The singleton axiom makes quantification exact.
-
-The observable operation `decide p` is lowered separately to `p`. In particular,
-applying a `DecidableEq α` and then observing its decision is exactly SMT equality;
-the concrete decision-procedure implementation remains proof-irrelevant. -/
+Decision values and dependent decision procedures share a singleton SMT sort:
+using Bool would add values absent from Lean's subsingleton. Observing `decide p`
+lowers to `p`, and observing `DecidableEq` lowers to equality independently of the
+proof-irrelevant decision implementation.
+-/
 
 private def hasDecidableCodomain (ty : Expr) : MetaM Bool := do
   forallTelescopeReducing ty fun _ body => do
@@ -64,7 +60,10 @@ private def decisionEncoding : TranslateM (SSort × SMT.Term) := do
 def decidableSort : SortHandler := fun ctx => do
   let ty := mkAppN ctx.fn ctx.args
   unless ← hasDecidableCodomain ty do return none
-  return some (← decisionEncoding).1
+  -- Every decision type is a singleton with this sort, so all share one owner.
+  let representative := mkApp (mkConst ``Decidable) (mkConst ``True)
+  if ty != representative then return some (.sameAs representative)
+  return some (.full (← decisionEncoding).1)
 
 /-- A concrete decision or dependent decision procedure is the unique inhabitant
 of the singleton decision sort. `Decidable` catches values and syntactic dependent
@@ -115,27 +114,14 @@ def dvd : LoweringHandler := fun ctx => do
 
 /-! ## String operations
 
-These are direct mappings to SMT's sequence-of-codepoints string theory. The
-overloaded append form is claimed only for the canonical `String` instance;
-custom dictionaries continue through the ordinary translator. Every handler
-also declines when a sort extension has replaced the built-in SMT `String`
-representation.
+Direct mappings require the built-in String representation and canonical append
+dictionary. Decline when a sort extension changes that representation.
 
-`String.replace` is deliberately absent: Lean inserts the replacement before
-each codepoint when the pattern is empty, while SMT `str.replace_all` returns
-the input unchanged. Character-pattern operations likewise require a dedicated
-`Char` codepoint encoding; `Char` is currently an opaque sort. Lean's validated
-string positions are UTF-8 byte offsets, while `String.take`/`drop` count
-codepoints but return `String.Slice`; both positions and slices therefore need
-a representation that relates them to the underlying SMT string. The numeric
-parsers accept underscore separators, so `String.toNat?`/`String.toInt?` also
-need more than direct symbol mappings.
-
-String order is also deliberately absent. SMT-LIB 2.6's string alphabet stops
-at `U+2FFFF`, while Lean strings admit Unicode scalar values through `U+10FFFF`.
-Mapping Lean's lexicographic order to `str.<` would expose that smaller domain:
-SMT can prove that every one-codepoint string is at most `U+2FFFF`, which is
-false in Lean.
+Several operations need additional encodings: empty-pattern replacement differs from
+SMT, Char needs a codepoint representation, positions use UTF-8 byte offsets, take/drop
+return slices, and numeric parsers accept underscores. String order is also omitted:
+SMT-LIB 2.6 stops at U+2FFFF while Lean admits scalar values through U+10FFFF, so
+exposing the smaller alphabet through order would prove false bounds.
 -/
 
 private def usesStringTheory (ctx : TranslationCtx) : TranslateM Bool := do
@@ -229,14 +215,21 @@ These use the same public `withFiniteArray` view available to downstream
 has replaced Crush's finite Array representation.
 -/
 
-private def optionTerms (elem : Expr) (value : SMT.Term) :
-    TranslateM (SMT.Term × SMT.Term) := do
-  let optionSort ← declareDatatype ``Option #[elem]
-  let noneCtor ← reserveCtorSymbol optionSort ``Option.none
-  let someCtor ← reserveCtorSymbol optionSort ``Option.some
-  let noneTerm := SMT.Term.const noneCtor
-  let someTerm := SMT.Term.app (.symb someCtor) #[value]
-  return (noneTerm, someTerm)
+/-- The SMT constructors of `Option elem`. -/
+private structure OptionCtors where
+  noneCtor : String
+  someCtor : String
+
+/-- The constructors of the SMT datatype that `Option elem` translates to, or `none`
+when `Option elem` is opaque in this query (an untranslatable `elem`) or a sort
+handler selected another representation. The lowering then declines. -/
+private def optionCtors? (elem : Expr) :
+    TranslateM (Option OptionCtors) := do
+  let optionTy ← mkAppM ``Option #[elem]
+  let some (_, _, _, optionSort) ← valueDatatypeSort? optionTy | return none
+  return some {
+    noneCtor := ← reserveCtorSymbol optionSort ``Option.none
+    someCtor := ← reserveCtorSymbol optionSort ``Option.some }
 
 private def guardedArrayStore (ctx : TranslationCtx)
     (elem arr idx value : Expr) : TranslateM (Option SMT.Term) := do
@@ -264,6 +257,14 @@ def arrayReplicate : LoweringHandler := fun ctx => do
     if !(← declaredFun dataFn) then
       markFunDeclared dataFn
       TranslateM.emitCommand (.declFun dataFn #[intSort, elemSort] dataSort)
+      -- Replay decodes the function as the contents of `Array.replicate`.
+      if let some u := (← getLevel elem).dec then
+        try
+          let inst ← synthInstance (mkApp (mkConst ``Nonempty [.succ u]) elem)
+          let outside := mkApp2 (mkConst ``FinArrayView.outside [u]) elem inst
+          TranslateM.recordSymbolExpr dataFn
+            (mkApp2 (mkConst ``FinArrayView.replicateData [u]) elem outside)
+        catch _ => pure ()
       let nName ← TranslateM.freshSymbol "n"
       let valueName ← TranslateM.freshSymbol "value"
       let iName ← TranslateM.freshSymbol "i"
@@ -273,9 +274,11 @@ def arrayReplicate : LoweringHandler := fun ctx => do
       let data := SMT.Term.app (.symb dataFn) #[n, v]
       let sentinel := SMT.Term.const encoding.sentinel
       let rhs := (smt| (ite (and (>= $i 0) (< $i $n)) $v $sentinel))
+      let equation := (smt| (= (select $data $i) $rhs))
+      -- A `Nat` value is a nonnegative `Int`: the axiom speaks of those only.
+      let body := if (← whnf elem).isConstOf ``Nat then (smt| (=> (>= $v 0) $equation)) else equation
       TranslateM.emitCommand (.assert (.forallE
-        #[(nName, intSort), (valueName, elemSort), (iName, intSort)]
-        (smt| (= (select $data $i) $rhs))))
+        #[(nName, intSort), (valueName, elemSort), (iName, intSort)] body))
     let data := SMT.Term.app (.symb dataFn) #[slength, svalue]
     return SMT.Term.app (.symb encoding.ctor) #[slength, data]
 
@@ -289,7 +292,7 @@ def arrayGetElem : LoweringHandler := fun ctx => do
   let #[coll, idxTy, elem, _, _, arr, idx, _] := ctx.args | return none
   let some arrayElem ← finiteArrayElem? coll | return none
   unless (← whnf idxTy).isConstOf ``Nat do return none
-  unless ← isDefEqReadOnly elem arrayElem do return none
+  unless ← isDefEqRigid elem arrayElem do return none
   unless ctx.hasInstanceHead 4 ``Array.instGetElemNatLtSize do return none
   let sidx ← ctx.emitTerm idx
   withFiniteArray ctx arrayElem arr fun view =>
@@ -300,7 +303,7 @@ def arrayGetElemBang : LoweringHandler := fun ctx => do
   let #[coll, idxTy, elem, _, _, inhabited, arr, idx] := ctx.args | return none
   let some arrayElem ← finiteArrayElem? coll | return none
   unless (← whnf idxTy).isConstOf ``Nat do return none
-  unless ← isDefEqReadOnly elem arrayElem do return none
+  unless ← isDefEqRigid elem arrayElem do return none
   unless ctx.hasInstanceHead 4 ``Array.instGetElem?NatLtSize do return none
   let sidx ← ctx.emitTerm idx
   let defaultFn := mkConst ``default [← getLevel elem]
@@ -314,12 +317,14 @@ def arrayGetElemOpt : LoweringHandler := fun ctx => do
   let #[coll, idxTy, elem, _, _, arr, idx] := ctx.args | return none
   let some arrayElem ← finiteArrayElem? coll | return none
   unless (← whnf idxTy).isConstOf ``Nat do return none
-  unless ← isDefEqReadOnly elem arrayElem do return none
+  unless ← isDefEqRigid elem arrayElem do return none
   unless ctx.hasInstanceHead 4 ``Array.instGetElem?NatLtSize do return none
+  let some option ← optionCtors? arrayElem | return none
   let sidx ← ctx.emitTerm idx
   withFiniteArray ctx arrayElem arr fun view => do
     let value := (smt| (select $(view.data) $sidx))
-    let (noneTerm, someTerm) ← optionTerms arrayElem value
+    let someTerm := SMT.Term.app (.symb option.someCtor) #[value]
+    let noneTerm := SMT.Term.const option.noneCtor
     return (smt| (ite (< $sidx $(view.length)) $someTerm $noneTerm))
 
 @[crush_lower Array.set]
@@ -395,9 +400,11 @@ def arrayBackBang : LoweringHandler := fun ctx => do
 @[crush_lower Array.back?]
 def arrayBackOpt : LoweringHandler := fun ctx => do
   let #[elem, arr] := ctx.args | return none
+  let some option ← optionCtors? elem | return none
   withFiniteArray ctx elem arr fun view => do
     let value := (smt| (select $(view.data) (- $(view.length) 1)))
-    let (noneTerm, someTerm) ← optionTerms elem value
+    let someTerm := SMT.Term.app (.symb option.someCtor) #[value]
+    let noneTerm := SMT.Term.const option.noneCtor
     return (smt| (ite (> $(view.length) 0) $someTerm $noneTerm))
 
 end Crush.DefaultLowerings

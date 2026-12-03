@@ -5,7 +5,9 @@ import Crush.Metatheory.Defunctionalization.Theory
 
 This module exposes the semantic consequence of the model-extension theorem:
 unsatisfiability of the complete generated first-order theory reflects to the
-higher-order source.
+higher-order source. It is deliberately independent of Lean-expression
+reification, custom datatype semantics, SMT command semantics, and solver
+certificates.
 -/
 
 namespace Crush.Metatheory.Defunctionalization

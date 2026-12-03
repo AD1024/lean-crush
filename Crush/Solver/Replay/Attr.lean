@@ -1,18 +1,22 @@
 import Lean
+import Crush.Solver.Replay.Format
 import Crush.SMT.Sexp
 import Crush.Solver.KernelCheck
-
-open Lean Elab Meta Tactic
 
 /-!
 # Extensible certificate replay
 
-Custom SMT lowerings can introduce theory operators that the built-in Alethe term
-decoder does not know. `@[crush_replay "operator"]` registers the inverse mapping
-needed by checked certificate replay. Rule handlers registered with
-`@[crush_replay_rule "rule"]` prove individual Alethe inferences from their
-already-replayed premises.
+`register_crush_replay term` and `@[crush_replay]` register inverse SMT term
+mappings shared by certificate formats. `register_replay_rule Alethe` and
+`register_replay_rule CPC` register inference handlers in separate registries.
+The low-level attribute is `@[crush_replay_rule Alethe "rule"]` (or `CPC`).
+
+Each rule tactic runs against a closed implication containing its replayed
+premises and captures. Returned proofs are validated before use. Priorities,
+conditions, and wildcard handlers operate within one format's registry.
 -/
+
+open Lean Elab Meta Tactic
 
 namespace Crush
 
@@ -28,6 +32,20 @@ structure ReplayTermContext where
   indices : Array Sexp
   /-- Recursively decoded Lean arguments. -/
   args : Array Expr
+  /-- Proofs of `Nonempty T` known to the replay, for types without an instance. -/
+  nonempty : Array Expr := #[]
+
+/-- A proof of `Nonempty ty`: an instance, or one of the `evidence` proofs. -/
+def nonemptyFrom? (evidence : Array Expr) (ty : Expr) : MetaM (Option Expr) := do
+  let level ← getLevel ty
+  let expected := mkApp (mkConst ``Nonempty [level]) ty
+  if let some inst ← (try some <$> synthInstance expected catch _ => pure none) then
+    return some inst
+  for proof in evidence do
+    let proofType ← whnfR (← inferType proof)
+    unless proofType.isAppOfArity ``Nonempty 1 do continue
+    if ← isDefEqGuarded proofType.appArg! ty then return some proof
+  return none
 
 /-- Reconstruct the Lean expression denoted by an SMT operator application.
 
@@ -110,8 +128,9 @@ structure ReplayBinding where
   name : Name
   value : Expr
 
-/-- One concrete Alethe inference offered to a replay rule handler. -/
+/-- One concrete certificate inference offered to a replay rule handler. -/
 structure ReplayRuleContext where
+  format : ReplayFormat := .alethe
   stepId : String
   rule : String
   target : Expr
@@ -130,7 +149,7 @@ def ReplayRuleContext.binding? (ctx : ReplayRuleContext) (name : Name) : Option 
   ctx.bindings.findSome? fun binding =>
     if binding.name == name then some binding.value else none
 
-/-- Patterns over raw Alethe S-expressions. -/
+/-- Patterns over raw certificate S-expressions. -/
 inductive ReplaySexpPattern where
   | ignore
   | rest
@@ -430,9 +449,9 @@ def hasReplayTermHandlersFor (head : String) : CoreM Bool := do
 
 /-- Run registered handlers for an application after built-in decoding declines. -/
 def runReplayTermHandlers (registry : ReplayTermRegistry)
-    (head : String) (indices : Array Sexp) (args : Array Expr) :
-    MetaM (Option Expr) := do
-  let context : ReplayTermContext := { head, indices, args }
+    (head : String) (indices : Array Sexp) (args : Array Expr)
+    (nonempty : Array Expr := #[]) : MetaM (Option Expr) := do
+  let context : ReplayTermContext := { head, indices, args, nonempty }
   for candidate in registry.getD head #[] do
     let result ←
       match candidate.implementation with
@@ -521,11 +540,10 @@ def ReplayRuleContext.runTactic (ctx : ReplayRuleContext)
     withReplayBindings ctx.bindings 0 #[] fun locals =>
       mkLetFVars (usedLetOnly := false) (generalizeNondepLet := false)
         locals implication
-  let stepParams ← collectProofParams #[implication]
-  let closedImplication ← instantiateMVars (← mkForallFVars stepParams implication)
+  let closedImplication ← closeTarget implication
   let saved ← saveState
-  try
-    let goal ← withLCtx {} {} do mkFreshExprMVar closedImplication
+  tryCatchRuntimeEx (do
+    let goal ← withLCtx {} {} do mkFreshExprMVar closedImplication.type
     let tacticGoal ← introReplayBinders goal.mvarId!
     let goals ←
       withOptions (fun options =>
@@ -535,11 +553,12 @@ def ReplayRuleContext.runTactic (ctx : ReplayRuleContext)
             Tactic.withoutRecover (evalTactic tactic)
     if goals.isEmpty then
       let assigned ← instantiateMVars goal
-      let proof := mkAppN (mkAppN assigned stepParams) proofs
-      return some proof
+      -- A tactic that fails at `done` admits what is left and reports no goals.
+      unless assigned.hasSorry do
+        return some (mkAppN (mkAppN assigned closedImplication.args) proofs)
     restoreState saved
     return none
-  catch _ =>
+  ) fun _ => do
     restoreState saved
     return none
 
@@ -559,19 +578,18 @@ def ReplayRuleContext.runMeta (ctx : ReplayRuleContext)
     withReplayBindings ctx.bindings 0 #[] fun locals =>
       mkLetFVars (usedLetOnly := false) (generalizeNondepLet := false)
         locals implication
-  let stepParams ← collectProofParams #[implication]
-  let closedImplication ← instantiateMVars (← mkForallFVars stepParams implication)
+  let closedImplication ← closeTarget implication
   let saved ← saveState
-  try
-    let goal ← withLCtx {} {} do mkFreshExprMVar closedImplication
+  tryCatchRuntimeEx (do
+    let goal ← withLCtx {} {} do mkFreshExprMVar closedImplication.type
     let procedureGoal ← introReplayBinders goal.mvarId!
     if ← procedure procedureGoal then
       let assigned ← instantiateMVars goal
-      let proof := mkAppN (mkAppN assigned stepParams) proofs
-      return some proof
+      unless assigned.hasSorry do
+        return some (mkAppN (mkAppN assigned closedImplication.args) proofs)
     restoreState saved
     return none
-  catch exception =>
+  ) fun exception => do
     trace[crush.replay] "replay metaprogram raised: {exception.toMessageData}"
     restoreState saved
     return none
@@ -595,6 +613,7 @@ def ReplayRuleContext.runMetaWithScopeFallback (ctx : ReplayRuleContext)
   ctx.runMeta procedure (includeScope := true)
 
 private structure ReplayRuleEntry where
+  format : ReplayFormat := .alethe
   rule : Option String
   declName : Name
   priority : Nat
@@ -606,14 +625,14 @@ private structure ReplayRuleDecl where
   deriving Inhabited
 
 private abbrev ReplayRuleState :=
-  Std.HashMap String (Array ReplayRuleDecl)
+  Std.HashMap (ReplayFormat × String) (Array ReplayRuleDecl)
 
 private def replayRuleKey (rule : Option String) : String :=
   rule.getD ""
 
 private def addReplayRuleEntry
     (state : ReplayRuleState) (entry : ReplayRuleEntry) : ReplayRuleState :=
-  state.alter (replayRuleKey entry.rule) fun entries =>
+  state.alter (entry.format, replayRuleKey entry.rule) fun entries =>
     (entries.getD #[]).push {
       declName := entry.declName
       priority := entry.priority
@@ -628,20 +647,27 @@ initialize crushReplayRuleExt :
         entries.foldl (init := state) addReplayRuleEntry
   }
 
-/-- Register a checked replay handler for one Alethe rule.
+declare_syntax_cat crushReplayFormat
+syntax "Alethe" : crushReplayFormat
+syntax "CPC" : crushReplayFormat
 
-Omitting the rule string registers a wildcard handler. Higher priorities run first,
-and returning `none` delegates to the next matching handler. -/
+private def replayFormatOfSyntax (stx : Syntax) : ReplayFormat :=
+  if stx[0].getAtomVal == "CPC" then .cpc
+  else .alethe
+
+/-- Register a checked inference handler. Omitting the format selects Alethe for
+compatibility; omitting the rule registers a format-specific wildcard. -/
 syntax (name := crushReplayRuleAttr)
-  "crush_replay_rule" (ppSpace str)? (ppSpace prio)? : attr
+  "crush_replay_rule" (ppSpace crushReplayFormat)? (ppSpace str)? (ppSpace prio)? : attr
 
 initialize registerBuiltinAttribute {
   name := `crushReplayRuleAttr
-  descr := "Register a lean-crush Alethe inference replay handler."
+  descr := "Register a format-indexed lean-crush inference replay handler."
   applicationTime := .afterCompilation
   add := fun declName stx _ => do
-    let rule := stx[1].getOptional?.bind (·.isStrLit?)
-    let priority ← getAttrParamOptPrio stx[2]
+    let format := stx[1].getOptional?.map replayFormatOfSyntax |>.getD .alethe
+    let rule := stx[2].getOptional?.bind (·.isStrLit?)
+    let priority ← getAttrParamOptPrio stx[3]
     let env ← getEnv
     let some info := env.find? declName
       | throwError "unknown declaration {declName}"
@@ -651,7 +677,7 @@ initialize registerBuiltinAttribute {
       throwError "@[crush_replay_rule] expects a declaration of type \
                   `ReplayRuleHandler`, but {declName} has type{indentExpr info.type}"
     modifyEnv fun env =>
-      crushReplayRuleExt.addEntry env { rule, declName, priority }
+      crushReplayRuleExt.addEntry env { format, rule, declName, priority }
 }
 
 /-- One left-hand-side alternative in an inference replay registration. -/
@@ -667,6 +693,7 @@ private structure ReplayConditionRef where
 
 /-- A shallow inference replay registration retained as syntax and run natively. -/
 structure ReplayRulePatternHandler where
+  format : ReplayFormat := .alethe
   alternatives : Array ReplayRuleAlternative
   condition : Option ReplayConditionRef
   tactic : TSyntax `tactic
@@ -675,7 +702,7 @@ structure ReplayRulePatternHandler where
   deriving Inhabited
 
 private abbrev ReplayRulePatternState :=
-  Std.HashMap String (Array ReplayRulePatternHandler)
+  Std.HashMap (ReplayFormat × String) (Array ReplayRulePatternHandler)
 
 private def addReplayRulePattern
     (state : ReplayRulePatternState)
@@ -685,7 +712,7 @@ private def addReplayRulePattern
   for alternative in entry.alternatives do
     unless rules.contains alternative.rule do
       rules := rules.push alternative.rule
-      state := state.alter alternative.rule fun entries =>
+      state := state.alter (entry.format, alternative.rule) fun entries =>
         (entries.getD #[]).push entry
   return state
 
@@ -714,11 +741,12 @@ structure ResolvedReplayRuleHandler where
 abbrev ReplayRuleRegistry :=
   Std.HashMap String (Array ResolvedReplayRuleHandler)
 
-unsafe def getReplayRuleHandlersUnsafe : MetaM ReplayRuleRegistry := do
+unsafe def getReplayRuleHandlersUnsafe (format : ReplayFormat := .alethe) : MetaM ReplayRuleRegistry := do
   let env ← getEnv
   let options ← getOptions
   let mut result : ReplayRuleRegistry := {}
-  for (rule, entries) in (crushReplayRuleExt.getState env).toList do
+  for ((entryFormat, rule), entries) in (crushReplayRuleExt.getState env).toList do
+    unless entryFormat == format do continue
     let handlers ← entries.filterMapM fun entry => do
       match env.evalConst ReplayRuleHandler options entry.declName with
       | .ok handler =>
@@ -729,7 +757,8 @@ unsafe def getReplayRuleHandlersUnsafe : MetaM ReplayRuleRegistry := do
       | .error error =>
         throwError "failed to evaluate replay rule handler `{entry.declName}`: {error}"
     result := result.insert rule handlers
-  for (rule, entries) in (crushReplayRulePatternExt.getState env).toList do
+  for ((entryFormat, rule), entries) in (crushReplayRulePatternExt.getState env).toList do
+    unless entryFormat == format do continue
     let entries ← entries.mapM fun entry => do
       let condition ← entry.condition.mapM fun reference => do
         match env.evalConst ReplayConditionHandler options reference.declName with
@@ -752,16 +781,18 @@ unsafe def getReplayRuleHandlersUnsafe : MetaM ReplayRuleRegistry := do
   return result
 
 @[implemented_by getReplayRuleHandlersUnsafe]
-opaque getReplayRuleHandlers : MetaM ReplayRuleRegistry
+opaque getReplayRuleHandlers (format : ReplayFormat := .alethe) : MetaM ReplayRuleRegistry
 
 /-- A successful registered replay together with its telemetry label. -/
 structure ReplayRuleResult where
   proof : Expr
   source : String
 
-/-- Run exact-rule handlers followed by wildcard handlers. -/
+/-- Run exact-rule handlers followed by wildcard handlers. A handler that throws declines,
+and `onError` receives its error. -/
 def runReplayRuleHandlersDetailed (registry : ReplayRuleRegistry)
-    (ctx : ReplayRuleContext) : TacticM (Option ReplayRuleResult) := do
+    (ctx : ReplayRuleContext) (onError : MessageData → TacticM Unit := fun _ => pure ()) :
+    TacticM (Option ReplayRuleResult) := do
   let handlers := registry.getD ctx.rule #[] ++ registry.getD "" #[]
   for entry in handlers do
     let saved ← saveState
@@ -789,6 +820,7 @@ def runReplayRuleHandlersDetailed (registry : ReplayRuleRegistry)
       match result with
       | some proof =>
         let proof ← validateProofCandidate ctx.target proof
+          (validated := ctx.premises.map (·.proof) ++ ctx.scopedProofs)
         let source :=
           match entry.implementation with
           | .declaration declName _ => s!"handler:{declName}"
@@ -797,12 +829,15 @@ def runReplayRuleHandlersDetailed (registry : ReplayRuleRegistry)
       | none =>
         restoreState saved
     catch exception =>
+      -- A throwing handler declines; later handlers may still replay the step.
       restoreState saved
       let source :=
         match entry.implementation with
         | .declaration declName _ => m!"handler `{declName}`"
         | .pattern _ _ => m!"pattern for `{ctx.rule}`"
-      throwError "replay rule {source} failed:\n{exception.toMessageData}"
+      let message := m!"replay rule {source} failed:\n{exception.toMessageData}"
+      trace[crush.replay] message
+      onError message
   return none
 
 /-- Compatibility wrapper for callers interested only in the reconstructed proof. -/
@@ -896,6 +931,23 @@ syntax (name := registerCrushReplayRule)
     (ppSpace "|" ppSpace crushReplayRulePattern)*
     (ppSpace "if" ppSpace ReplayParser.fencedCondition)? ppSpace "=>" ppSpace
     "by" ppSpace ReplayParser.fencedTacticSeq ppLine ">>" : command
+
+/-- Register a checked inference handler for the selected certificate format. -/
+syntax (name := registerReplayRule)
+  "register_replay_rule" ppSpace crushReplayFormat
+    (ppSpace "|" ppSpace crushReplayFormat)* (ppSpace prio)? ppSpace
+    "<<" ppLine crushReplayRulePattern
+    (ppSpace "|" ppSpace crushReplayRulePattern)*
+    (ppSpace "if" ppSpace ReplayParser.fencedCondition)? ppSpace "=>" ppSpace
+    "by" ppSpace ReplayParser.fencedTacticSeq ppLine ">>" : command
+
+macro_rules
+  | `(command| register_crush_replay rule $[$priority:prio]?
+      << $first:crushReplayRulePattern $[| $rest:crushReplayRulePattern]*
+        $[if $condition:term]? => by $tactics:tacticSeq >>) =>
+    `(command| register_replay_rule Alethe $[$priority:prio]?
+      << $first:crushReplayRulePattern $[| $rest:crushReplayRulePattern]*
+        $[if $condition:term]? => by $tactics:tacticSeq >>)
 
 /--
 Register the inverse of a custom SMT operator as a pattern and Lean term.
@@ -1161,7 +1213,8 @@ private def expandReplayTermPattern
 
 open Elab Command in
 elab_rules : command
-  | `(command| register_crush_replay rule $[$priority:prio]?
+  | `(command| register_replay_rule $format:crushReplayFormat
+      $[| $formats:crushReplayFormat]* $[$priority:prio]?
       << $first:crushReplayRulePattern
          $[| $rest:crushReplayRulePattern]*
          $[if $condition:term]? =>
@@ -1193,14 +1246,16 @@ elab_rules : command
       rule := alternative.ruleName
       args := alternative.args
     }
-    modifyEnv fun env =>
-      crushReplayRulePatternExt.addEntry env {
-        alternatives
-        condition
-        tactic
-        label
-        priority
-      }
+    for format in #[format] ++ formats do
+      modifyEnv fun env =>
+        crushReplayRulePatternExt.addEntry env {
+          format := replayFormatOfSyntax format
+          alternatives
+          condition
+          tactic
+          label
+          priority
+        }
   | `(command| register_crush_replay term $[$priority:prio]?
       << $first:crushReplayTermPattern
          $[| $rest:crushReplayTermPattern]* =>

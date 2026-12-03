@@ -1,39 +1,44 @@
 import Lean.Elab.Tactic.Omega.Frontend
-import Crush.Solver.ReplayAttr
+import Crush.Solver.Replay.Term
+
+/-!
+# Arithmetic replay rules
+
+Built-in `register_crush_replay` handlers for integer and rational arithmetic,
+including linear certificates, polynomial normalization, and absolute values.
+The supporting lemmas and witness checkers produce Lean proofs for each step.
+-/
 
 open Lean Meta Elab Tactic Omega
 open Lean.Elab.Tactic.Omega
 
-namespace Crush.Alethe
+namespace Crush.Replay
 
 open Crush SMT
 
--- table4:begin arithmetic lemma alethearithmetic-1
 private def rationalTarget : ReplayConditionHandler := fun ctx =>
   return (ctx.target.find? (·.isConstOf ``Rat)).isSome
--- table4:end alethearithmetic-1
 
--- table4:begin arithmetic handler alethearithmetic-2
-register_crush_replay rule low <<
+register_replay_rule Alethe | CPC low <<
   (evaluate ..) if rationalTarget => by decide +kernel
 >>
 
-register_crush_replay rule low <<
-  (poly_simp_rel ..) if rationalTarget => by
+register_replay_rule Alethe | CPC low <<
+  (poly_simp_rel ..) | (arith_poly_norm_rel ..) if rationalTarget => by
     simp_all (failIfUnchanged := false) only
       [← Rat.intCast_le_intCast, ← Rat.intCast_lt_intCast]
     <;> grind
 >>
 
-register_crush_replay rule low <<
+register_replay_rule Alethe | CPC low <<
   (rare_rewrite "arith-int-geq-tighten"
+    (term value : Int) (term bound : Rat) (term limit : Int)) |
+  ("arith-int-geq-tighten"
     (term value : Int) (term bound : Rat) (term limit : Int)) => by
     have rounded : bound.ceil = limit := by decide +kernel
     simpa only [rounded] using (Rat.ceil_le_iff (x := bound) (y := value)).symm
 >>
--- table4:end alethearithmetic-2
 
--- table4:begin arithmetic lemma alethearithmetic-3
 private structure RationalCoefficient where
   numerator : Int
   denominator : Nat
@@ -312,21 +317,281 @@ private def proveLinearRelationIff (goal : MVarId) : TacticM Bool := goal.withCo
         catch _ =>
           pure ()
   return false
--- table4:end alethearithmetic-3
 
--- table4:begin arithmetic handler alethearithmetic-4
 @[crush_replay_rule "la_generic" high]
 def replayLinearArithmetic : ReplayRuleHandler := fun ctx => do
   let some coefficients := integerMultipliers ctx.args | return none
   ctx.runMetaWithScopeFallback (checkLinearWitness coefficients)
 
-@[crush_replay_rule "poly_simp" high]
+@[crush_replay_rule Alethe "poly_simp" high,
+  crush_replay_rule CPC "arith_poly_norm" high]
 def replayPolynomialEquality : ReplayRuleHandler := fun ctx =>
   ctx.runMeta proveLinearEquality
 
-@[crush_replay_rule "poly_simp_rel" high]
+@[crush_replay_rule Alethe "poly_simp_rel" high,
+  crush_replay_rule CPC "arith_poly_norm_rel" high]
 def replayPolynomialRelation : ReplayRuleHandler := fun ctx =>
   ctx.runMeta proveLinearRelationIff
--- table4:end alethearithmetic-4
 
-end Crush.Alethe
+/-! ## Integer rewrites and multiplication -/
+
+private theorem intAbsEq (left right : Int) :
+    intAbs left = intAbs right ↔ left = right ∨ left = -right := by
+  unfold intAbs
+  by_cases hl : left < 0 <;> by_cases hr : right < 0 <;>
+    simp [hl, hr] <;> omega
+
+private theorem intAbsGt (left right : Int) :
+    intAbs left > intAbs right ↔
+      if left ≥ 0 then
+        if right ≥ 0 then left > right else left > -right
+      else
+        if right ≥ 0 then -left > right else -left > -right := by
+  unfold intAbs
+  split <;> split <;> split <;> split <;> omega
+
+private theorem intAbsNatCast (value : Int) : intAbs value = (value.natAbs : Int) := by
+  unfold intAbs
+  split
+  · exact (Int.ofNat_natAbs_of_nonpos (by omega)).symm
+  · exact (Int.natAbs_of_nonneg (by omega)).symm
+
+private theorem intAbsSquareLt (left right : Int) (h : intAbs left < intAbs right) :
+    intAbs (left * left) < intAbs (right * right) := by
+  simp only [intAbsNatCast, Int.natAbs_mul, Int.ofNat_lt] at *
+  exact Nat.mul_lt_mul_of_lt_of_lt h h
+
+private theorem intSquarePositive (value : Int) (h : value ≠ 0) : value * value > 0 := by
+  by_cases hn : value < 0
+  · exact Int.mul_pos_of_neg_of_neg hn hn
+  · exact Int.mul_pos (by omega) (by omega)
+
+private theorem intLeNorm (left right : Int) :
+    (left ≤ right ↔ ¬left ≥ right + 1) := by
+  omega
+
+private theorem intElimLt (left right : Int) :
+    (left < right ↔ ¬left ≥ right) := by
+  omega
+
+private theorem intElimGt (left right : Int) :
+    (left > right ↔ ¬right ≥ left) := by
+  omega
+
+private theorem intMulNegative (coefficient left right : Int) :
+    coefficient < 0 ∧ left ≥ right →
+      coefficient * left ≤ coefficient * right := fun hypothesis =>
+  Int.mul_le_mul_of_nonpos_left (Int.le_of_lt hypothesis.1) hypothesis.2
+
+private theorem intMulPositive (coefficient left right : Int) :
+    coefficient > 0 ∧ left ≤ right →
+      coefficient * left ≤ coefficient * right := fun hypothesis =>
+  Int.mul_le_mul_of_nonneg_left hypothesis.2 (Int.le_of_lt hypothesis.1)
+
+private theorem intMulPositiveEq (coefficient left right : Int) :
+    coefficient > 0 ∧ left = right →
+      coefficient * left = coefficient * right := fun hypothesis =>
+  congrArg (coefficient * ·) hypothesis.2
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-leq-norm" ..) |
+  ("arith-leq-norm" ..) => by exact intLeNorm _ _
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-elim-lt" ..) |
+  ("arith-elim-lt" ..) => by exact intElimLt _ _
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-elim-gt" ..) |
+  ("arith-elim-gt" ..) => by exact intElimGt _ _
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-geq-norm1-int" ..) |
+  ("arith-geq-norm1-int" ..) => by exact Int.sub_nonneg.symm
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-abs-eq" ..) |
+  ("arith-abs-eq" ..) => by exact intAbsEq _ _
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (rare_rewrite "arith-abs-int-gt" (term left : Int) (term right : Int)) |
+  ("arith-abs-int-gt" (term left : Int) (term right : Int)) => by
+    exact intAbsGt left right
+>>
+
+/-- The sign of a product from the signs of its factors, found among the hypotheses. -/
+syntax "crush_product_sign" : tactic
+
+macro_rules
+  | `(tactic| crush_product_sign) => `(tactic| first
+      | assumption
+      | (apply Int.mul_pos <;> crush_product_sign)
+      | (apply Int.mul_pos_of_neg_of_neg <;> crush_product_sign)
+      | (apply Int.mul_neg_of_pos_of_neg <;> crush_product_sign)
+      | (apply Int.mul_neg_of_neg_of_pos <;> crush_product_sign)
+      | omega)
+
+/-- Replace each integer hypothesis `¬a = b` by the two cases `a < b` and `b < a`. -/
+private partial def splitDisequalities (goal : MVarId) : MetaM (List MVarId) :=
+  goal.withContext do
+    for decl in ← getLCtx do
+      if decl.isImplementationDetail then continue
+      let some equation := (← instantiateMVars decl.type).not? | continue
+      let some (carrier, left, right) := equation.eq? | continue
+      unless carrier.isConstOf ``Int do continue
+      let order := mkApp3 (mkConst ``Int.lt_or_gt_of_ne) left right decl.toExpr
+      let goal ← goal.assert `order (← inferType order) order
+      let (order, goal) ← goal.intro1
+      let goal ← goal.clear decl.fvarId
+      let cases ← goal.cases order
+      return (← cases.toList.mapM fun case => splitDisequalities case.mvarId).flatten
+    return [goal]
+
+/-- Split conjunctions and integer disequalities among the hypotheses into sign facts. -/
+elab "crush_split_signs" : tactic => do
+  let goal ← (← getMainGoal).casesAnd
+  replaceMainGoal (← splitDisequalities goal)
+
+-- Split the sign conditions (`x ≠ 0` into `x < 0` or `x > 0`), then read the product's sign.
+register_replay_rule Alethe | CPC low <<
+  (la_mult_sign ..) | (arith_mult_sign ..) => by
+    first
+      | exact intSquarePositive _ (by assumption)
+      | (crush_split_signs <;> crush_product_sign)
+>>
+
+private theorem intAbsNonneg (value : Int) : 0 ≤ intAbs value := by
+  unfold intAbs
+  split <;> omega
+
+private theorem intAbsMul (left right : Int) :
+    intAbs (left * right) = intAbs left * intAbs right := by
+  simp only [intAbsNatCast, Int.natAbs_mul, Int.natCast_mul]
+
+private theorem intAbsMulGt (a b c d : Int) (h₁ : intAbs a > intAbs b)
+    (h₂ : intAbs c > intAbs d) : intAbs (a * c) > intAbs (b * d) := by
+  rw [intAbsMul, intAbsMul]
+  have hb := intAbsNonneg b
+  have hd := intAbsNonneg d
+  calc intAbs b * intAbs d
+      ≤ intAbs b * intAbs c := Int.mul_le_mul_of_nonneg_left (Int.le_of_lt h₂) hb
+    _ < intAbs a * intAbs c := Int.mul_lt_mul_of_pos_right h₁ (by omega)
+
+private theorem intAbsMulEq (a b c d : Int) (h₁ : intAbs a = intAbs b)
+    (h₂ : intAbs c = intAbs d) : intAbs (a * c) = intAbs (b * d) := by
+  rw [intAbsMul, intAbsMul, h₁, h₂]
+
+/-- A strict comparison survives a factor of equal absolute value that is not zero. -/
+private theorem intAbsMulGtEq (a b c d : Int) (h₁ : intAbs a > intAbs b)
+    (h₂ : intAbs c = intAbs d ∧ ¬c = 0) : intAbs (a * c) > intAbs (b * d) := by
+  have positive : 0 < intAbs c := by
+    have := h₂.2
+    unfold intAbs
+    split <;> omega
+  calc intAbs (b * d) = intAbs b * intAbs d := intAbsMul b d
+    _ = intAbs b * intAbs c := congrArg (intAbs b * ·) h₂.1.symm
+    _ < intAbs a * intAbs c := Int.mul_lt_mul_of_pos_right h₁ positive
+    _ = intAbs (a * c) := (intAbsMul a c).symm
+
+/-- The factors of `intAbs (a * c)`. -/
+private def absProductFactors? (e : Expr) : Option (Expr × Expr) :=
+  if e.isAppOfArity ``intAbs 1 && e.appArg!.isAppOfArity ``HMul.hMul 6 then
+    some (e.appArg!.appFn!.appArg!, e.appArg!.appArg!)
+  else none
+
+/-- Compare the absolute values of two products factor by factor, from comparisons among
+the hypotheses. The product lemmas are applied only to a goal that is written as one:
+unifying them with any other comparison unfolds `intAbs`. -/
+private partial def absProduct (goal : MVarId) : MetaM Bool := goal.withContext do
+  if ← observing? goal.assumption <&> (·.isSome) then return true
+  let target ← instantiateMVars (← goal.getType)
+  let (lemmas, left, right) ← match target.getAppFnArgs with
+    | (``GT.gt, #[_, _, left, right]) => pure ([``intAbsMulGt, ``intAbsMulGtEq], left, right)
+    | (``Eq, #[_, left, right]) => pure ([``intAbsMulEq], left, right)
+    | _ => return false
+  let some (a, c) := absProductFactors? left | return false
+  let some (b, d) := absProductFactors? right | return false
+  for lemma in lemmas do
+    let saved ← saveState
+    let closed ← try
+        let factors ← goal.apply (mkApp4 (mkConst lemma) a b c d)
+        factors.allM absProduct
+      catch _ => pure false
+    if closed then return true
+    saved.restore
+  return false
+
+elab "crush_abs_product" : tactic => do
+  unless ← absProduct (← getMainGoal) do
+    throwError "the factors are not compared among the hypotheses"
+  replaceMainGoal []
+
+register_replay_rule Alethe | CPC low <<
+  (la_mult_abs_comparison ..) | (arith_mult_abs_comparison ..) => by
+    first
+    | crush_abs_product
+    | exact intAbsSquareLt _ _ ((intAbsGt _ _).mpr (by assumption))
+    | exact intAbsSquareLt _ _ (by assumption)
+    | grind [intAbs]
+>>
+
+private def hasIntAbsPremise : ReplayConditionHandler := fun ctx =>
+  return ctx.premises.any fun premise =>
+    (premise.clause.find? (·.isConstOf ``intAbs)).isSome
+
+-- Alethe closes these anchors with expanded sign tests, while their final
+-- arithmetic step still states the comparison using absolute values.
+register_replay_rule Alethe | CPC low <<
+  (subproof ..) | (scope ..) if hasIntAbsPremise => by
+    simp only [← intAbsGt] at *
+    grind (ematch := 0) only
+>>
+
+private theorem intMulNegativeEq (c l r : Int) : c < 0 ∧ l = r → c * l = c * r :=
+  fun h => congrArg (c * ·) h.2
+
+private theorem intMulNegativeLt (c l r : Int) : c < 0 ∧ l < r → c * l > c * r :=
+  fun h => Int.mul_lt_mul_of_neg_left h.2 h.1
+
+private theorem intMulNegativeLe (c l r : Int) : c < 0 ∧ l ≤ r → c * l ≥ c * r :=
+  fun h => Int.mul_le_mul_of_nonpos_left (Int.le_of_lt h.1) h.2
+
+private theorem intMulNegativeGt (c l r : Int) : c < 0 ∧ l > r → c * l < c * r :=
+  fun h => Int.mul_lt_mul_of_neg_left h.2 h.1
+
+private theorem intMulPositiveLt (c l r : Int) : c > 0 ∧ l < r → c * l < c * r :=
+  fun h => Int.mul_lt_mul_of_pos_left h.2 h.1
+
+private theorem intMulPositiveGt (c l r : Int) : c > 0 ∧ l > r → c * l > c * r :=
+  fun h => Int.mul_lt_mul_of_pos_left h.2 h.1
+
+private theorem intMulPositiveGe (c l r : Int) : c > 0 ∧ l ≥ r → c * l ≥ c * r :=
+  fun h => Int.mul_le_mul_of_nonneg_left h.2 (Int.le_of_lt h.1)
+
+-- One lemma per relation: the conclusion flips for a negative factor.
+register_replay_rule Alethe | CPC low <<
+  (la_mult_neg ..) | (arith_mult_neg ..) =>
+    by first
+      | exact intMulNegative _ _ _ (by assumption)
+      | exact intMulNegativeEq _ _ _ (by assumption)
+      | exact intMulNegativeLe _ _ _ (by assumption)
+      | exact intMulNegativeLt _ _ _ (by assumption)
+      | exact intMulNegativeGt _ _ _ (by assumption)
+>>
+
+register_replay_rule Alethe | CPC low <<
+  (la_mult_pos ..) | (arith_mult_pos ..) =>
+    by first
+      | exact intMulPositive _ _ _ (by assumption)
+      | exact intMulPositiveEq _ _ _ (by assumption)
+      | exact intMulPositiveGe _ _ _ (by assumption)
+      | exact intMulPositiveLt _ _ _ (by assumption)
+      | exact intMulPositiveGt _ _ _ (by assumption)
+>>
+
+end Crush.Replay

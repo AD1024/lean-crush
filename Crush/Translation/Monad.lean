@@ -1,26 +1,18 @@
 import Lean
 import Crush.SMT.Syntax
 import Crush.Frontend.Config
-open Lean
 
 /-!
 # The translation monad `TranslateM`
 
-`TranslateM` is the shared context in which a Lean `Expr` is turned into a
-`Crush.SMT.Term`. It is the monad that **user translation metaprograms run in**,
-so its public surface is part of lean-crush's extension API and must stay stable
-and ergonomic.
-
-Responsibilities:
-* Allocate and remember SMT symbols for Lean atoms (sorts, constants, e-vars),
-  keeping a bijective high↔low name map.
-* Accumulate the `Command` list (declarations, definitions, assertions).
-* Provide the recursive entry points (`emitSort`, `emitTerm`) that user handlers
-  call to translate sub-expressions, so a handler can translate a constant while
-  delegating its arguments back to the default machinery.
-* Track provenance so `:named` assertions map back to source lemmas for unsat
-  cores and error reporting.
+Shared translation state for structural translation and user handlers. Track
+structural symbol identities, emitted commands, source provenance, binder mappings,
+encoding caches, and evidence used to justify representation choices.
+Retain the original local context so translation-only binders cannot justify
+unconditional inhabitation or escape into trusted proof dependencies.
 -/
+
+open Lean
 
 namespace Crush
 
@@ -97,9 +89,82 @@ structure RegistryCache where
   hasResult       : Option Bool := none
   deriving Inhabited
 
+/-- The encoding a sort handler chooses for a Lean type. -/
+inductive SortEncoding where
+  /-- Encode the type exactly as `ty`: the same sort and the same validity predicate. -/
+  | sameAs (ty : Expr)
+  /-- Encode the type as `sort`, every value of which must stand for a value of the type. -/
+  | full (sort : SMT.SSort)
+  /-- Encode a type whose values `m` correspond one-to-one to the functions `lookup m` as
+      `(Array key value)`, where `select a k` reads `lookup m k`. Crush adds the guard. -/
+  | totalMap (key value lookup : Expr)
+  deriving Inhabited
+
+/-- Whose encoding the values of a type use. -/
+inductive EncodingOwner where
+  /-- Crush's built-in encoding of the normal form `nf`. -/
+  | builtin (nf : Expr)
+  /-- A sort handler's `.full` encoding of `ty`. -/
+  | handler (ty : Expr)
+  /-- A `.totalMap` encoding: its lookup and the owners of its key and value encodings. -/
+  | totalMap (lookup : Expr) (key value : EncodingOwner)
+  deriving BEq, Inhabited
+
+/-- The array encoding of total maps from one key encoding to one value encoding. -/
+structure TotalMapEncoding where
+  keySort : SMT.SSort
+  valueSort : SMT.SSort
+  /-- The validity predicate, when some arrays stand for no map. -/
+  wf? : Option String := none
+  /-- The value every valid array holds at keys that stand for no Lean key. -/
+  pad? : Option String := none
+  deriving Inhabited
+
+/-- Declarations shared by the total maps encoded as one array sort. -/
+structure TotalMapSort where
+  /-- Bound names of the guard's key and array, the same in every guard of the sort so that
+      equal guards print equally. -/
+  key : String
+  array : String
+  /-- The padding value, never guarded: any value of the sort serves every map. -/
+  pad? : Option String := none
+  /-- `wf_map` predicates by printed body. -/
+  guards : Std.HashMap String String := {}
+  deriving Inhabited
+
+/-- A sort handler's encoding of a type, resolved. -/
+structure SortClaim where
+  sort : SMT.SSort
+  encoding : SortEncoding
+  owner : EncodingOwner
+  /-- The key, value and lookup of a `.totalMap` encoding, directly or through `.sameAs`. -/
+  totalMap? : Option (Expr × Expr × Expr) := none
+  deriving Inhabited
+
+/-- The value of an SMT `let` variable in scope. -/
+structure LetValue where
+  /-- The value as written; it may mention enclosing `let` variables. -/
+  value : Expr
+  /-- `value` with the enclosing `let` variables substituted, except captured ones. -/
+  expanded : Expr
+  /-- The variable is a parameter of the closure being defined, whose defining axiom does
+      not bind it to `value`. -/
+  captured : Bool := false
+  deriving Inhabited
+
 /-- Mutable translation state. -/
 structure TranslateState where
   cfg        : Config
+  /-- The real query context, before translation introduces hypothetical constructor
+      fields, lambda parameters, or quantifier binders. Only this context may justify
+      representing a Lean type by a nonempty, unguarded SMT carrier. -/
+  inputLCtx : LocalContext := {}
+  inputLocalInstances : LocalInstances := #[]
+  /-- Inhabitation evidence is stable because it is checked only in `inputLCtx`. -/
+  nonemptyCarriers : Std.HashMap Expr Bool := {}
+  /-- Proofs used to justify encoding choices, ascribed to their expected propositions.
+      These are retained by trusted discharge just like asserted fact proofs. -/
+  encodingEvidence : Array Expr := #[]
   /-- Bijection between high-level atoms and emitted SMT symbols. -/
   atomToName : Std.HashMap String String := {}
   /-- Structural identities for expression-derived symbols. Kept separate from
@@ -110,13 +175,16 @@ structure TranslateState where
 
       `nameToAtom` records only a diagnostic label, which cannot be turned back
       into an `Expr`. Proof replay
-      (`Crush/Solver/AletheReplay.lean`) needs the real term: an Alethe proof mentions
+      (`Crush/Solver/Alethe/Replay.lean`) needs the real term: an Alethe proof mentions
       the emitted symbols, and each step has to be restated as a Lean proposition. This
       map is the inverse direction, populated where a symbol is allocated for a Lean
       head (`defaultApp`), specialized at its erased type and instance arguments.
       Datatype sorts retain their instantiated Lean types. Absence is not an error — a symbol with no recorded term
       simply makes replay decline that step. -/
   nameToExpr : Std.HashMap String Expr := {}
+  /-- Lean constants left uninterpreted: applied as SMT functions without a lowering,
+  handler, or datatype encoding. Their equations are what the solver lacks. -/
+  uninterpretedHeads : Std.HashSet Name := {}
   /-- Name-collision counter: how many times each sanitized base name is taken. -/
   usedNames  : Std.HashMap String Nat := {}
   /-- Requested derived symbol → collision-free allocated symbol. -/
@@ -143,6 +211,46 @@ structure TranslateState where
   funVars    : Std.HashMap FVarId String := {}
   /-- Registry lookups already resolved during this run. -/
   registries : RegistryCache := {}
+  /-- Universe parameters of the declaration being proved, when the caller knows them
+      (`runCrush`). A trusted dependency mentioning any other `Level.param` has picked
+      up a library declaration's own universe parameter through an uninstantiated type,
+      so it is rejected with an internal error. `none` (direct API use) skips the check. -/
+  levelParams : Option (List Name) := none
+  /-- Datatype (and finite-array) instantiations whose declaration was refused in
+      this query because a field sort cannot be translated. They are opaque sorts
+      everywhere in the query. Keys are normalized like `structuralToName`. -/
+  opaqueDatatypes : Std.HashSet StructuralKey := {}
+  /-- Normalized forms of structural-key type components, which every symbol lookup
+      would otherwise recompute with `reduceAll`. -/
+  normalizedTypes : Std.HashMap Expr Expr := {}
+  /-- SMT `let` variables in scope, with their values. -/
+  letValues : Std.HashMap FVarId LetValue := {}
+  /-- Captured `let` variables opened (`openLet`) by the handler running now. -/
+  openedCaptured : Array FVarId := #[]
+  /-- Each type offered to the sort handlers, with the resolved claim, or `none` when every
+      handler declined. -/
+  sortClaims : Std.HashMap Expr (Option SortClaim) := {}
+  /-- Types whose sort handlers are running. -/
+  claimsInProgress : Array Expr := #[]
+  /-- For each synonym-expanded sort (printed), the types encoded as it and their owners.
+      Lean passes values between definitionally equal types, so their owners must agree. -/
+  encodingsBySort : Std.HashMap String (Array (Expr × EncodingOwner)) := {}
+  /-- Datatype sorts whose declaration is in progress: reserved, but not yet emitted. -/
+  datatypesInProgress : Std.HashSet String := {}
+  /-- For each datatype or finite-array sort: the instance that declared it, and the sorts
+      and owners of its fields or element (`none` for proof fields). -/
+  sharedComponents : Std.HashMap String (Expr × Array (SMT.SSort × Option EncodingOwner)) := {}
+  /-- Instances (after `whnf`) checked to encode their components like the declaring instance
+      of their datatype or finite-array sort, and that sort. -/
+  sharedInstances : Std.HashMap Expr String := {}
+  /-- Types whose encodings `resolveEncoding` has resolved. -/
+  resolvedEncodings : Std.HashSet Expr := {}
+  /-- Total-map encodings declared so far, one per key and value sorts and agreeing owners. -/
+  totalMapSorts : Std.HashMap String TotalMapSort := {}
+  /-- The `define-sort` synonyms emitted so far: arity and body. -/
+  sortSynonyms : Std.HashMap String (Nat × SMT.SSort) := {}
+  /-- Sort symbols in claimed sorts, which a later synonym would reinterpret. -/
+  claimedSortSymbols : Std.HashSet String := {}
   deriving Inhabited
 
 /-- The translation monad. `MetaM` at the bottom gives us `whnf`, unification,
@@ -155,16 +263,83 @@ def isDefEqReadOnly (left right : Expr) : MetaM Bool :=
   withoutModifyingState do
     Meta.isDefEqGuarded left right
 
+/-- Test equality without even temporarily specializing caller metavariables.
+Semantic encoding eligibility needs this stronger check; pattern matching may
+instead use `isDefEqReadOnly` to test whether an instantiation is possible. -/
+def isDefEqRigid (left right : Expr) : MetaM Bool :=
+  withoutModifyingState <| Meta.withNewMCtxDepth do
+    Meta.isDefEqGuarded left right
+
 namespace TranslateM
 
-def run {α : Type} (cfg : Config) (x : TranslateM α) : MetaM (α × TranslateState) :=
-  StateRefT'.run x { cfg := cfg }
+def run {α : Type} (cfg : Config) (x : TranslateM α)
+    (levelParams : Option (List Name) := none) : MetaM (α × TranslateState) := do
+  StateRefT'.run x {
+    cfg
+    inputLCtx := ← getLCtx
+    inputLocalInstances := ← Meta.getLocalInstances
+    levelParams }
 
 @[inline] def getConfig : TranslateM Config := return (← get).cfg
 
+end TranslateM
+
+/-- Reject a universe parameter outside `allowed` in a trusted dependency. Such a
+parameter can only come from a library declaration's own universe parameters (for
+example a constructor type read without instantiating its levels), and the
+dependency would either fail to be added or silently denote the wrong universe. -/
+def checkDependencyLevelParams (allowed : Option (List Name)) (what : String)
+    (e : Expr) : MetaM Unit := do
+  let some allowed := allowed | return
+  for param in (collectLevelParams {} e).params do
+    unless allowed.contains param do
+      throwError "crush: internal — {what} mentions the universe parameter `{param}`, \
+                  which is not a universe of the current declaration"
+
+namespace TranslateM
+
+/-- Retain evidence only when it is valid in the original query context.
+Hypotheses introduced while translating a binder cannot justify unconditional
+encoding decisions or escape into the final proof. -/
+def recordEncodingEvidence (expected proof : Expr) : TranslateM Bool := do
+  let proof ← instantiateMVars (Meta.mkExpectedPropHint proof expected)
+  if proof.hasMVar then return false
+  let st ← get
+  checkDependencyLevelParams st.levelParams "encoding evidence" proof
+  for id in (Lean.collectFVars {} proof).fvarIds do
+    let some decl := st.inputLCtx.find? id | return false
+    if decl.isImplementationDetail then return false
+  unless st.encodingEvidence.contains proof do
+    modify fun s => { s with encodingEvidence := s.encodingEvidence.push proof }
+  return true
+
 /-- Emit a command into the running script. -/
-def emitCommand (c : SMT.Command) : TranslateM Unit :=
+def emitCommand (c : SMT.Command) : TranslateM Unit := do
+  if let .defSort name params body := c then
+    if (← get).claimedSortSymbols.contains name then
+      throwError "crush: a sort handler used the SMT sort `{name}` before its `define-sort`."
+    modify fun s => { s with sortSynonyms := s.sortSynonyms.insert name (params.size, body) }
   modify fun s => { s with commands := s.commands.push c }
+
+/-- `s` with the `define-sort` synonyms emitted so far expanded, or `none` if the expansion
+does not finish within a fixed depth. -/
+partial def resolveSort (s : SSort) : TranslateM (Option SSort) := do
+  let synonyms := (← get).sortSynonyms
+  let rec go (fuel : Nat) : SSort → Option SSort
+    | .app id args => do
+      let args ← args.mapM (go fuel)
+      let .symb name := id | return .app id args
+      let some (arity, body) := synonyms[name]? | return .app id args
+      unless args.size == arity do return .app id args
+      let fuel + 1 := fuel | none
+      go fuel (instantiate body args)
+    | s => some s
+  return go 32 s
+where
+  instantiate (body : SSort) (args : Array SSort) : SSort :=
+    match body with
+    | .bvar i => args[i]?.getD body
+    | .app id nested => .app id (nested.map (instantiate · args))
 
 private def sanitizeSymbol (s : String) : String :=
   -- The same alphabet the printer accepts unquoted (`Print.simpleSymbolSpecials`).
@@ -239,7 +414,10 @@ private def normalizeStructuralKey (key : StructuralKey) : TranslateM Structural
     Meta.Sym.normalizeLevels (← instantiateMVars e)
   let typeExprs ← key.typeExprs.mapM fun e => do
     let e ← instantiateMVars e
-    Meta.Sym.normalizeLevels (← Meta.withReducible <| Meta.reduceAll e)
+    if let some normalized := (← get).normalizedTypes[e]? then return normalized
+    let normalized ← Meta.Sym.normalizeLevels (← Meta.withReducible <| Meta.reduceAll e)
+    modify fun s => { s with normalizedTypes := s.normalizedTypes.insert e normalized }
+    return normalized
   return { key with exprs, typeExprs }
 
 /-- Look up or allocate an expression-derived symbol using structural identity. -/
@@ -259,12 +437,27 @@ def structuralSymbol? (key : StructuralKey) : TranslateM (Option String) := do
   let key ← normalizeStructuralKey key
   return (← get).structuralToName.get? key
 
+/-- Record that a structural datatype identity is opaque for the rest of the query. -/
+def markOpaqueStructural (key : StructuralKey) : TranslateM Unit := do
+  let key ← normalizeStructuralKey key
+  modify fun s => { s with opaqueDatatypes := s.opaqueDatatypes.insert key }
+
+/-- Whether a structural datatype identity was made opaque earlier in the query. -/
+def isOpaqueStructural (key : StructuralKey) : TranslateM Bool := do
+  let key ← normalizeStructuralKey key
+  return (← get).opaqueDatatypes.contains key
+
 /-- Record that SMT symbol `name` stands for the Lean term `e`, for proof replay.
 Idempotent; the first recording wins, so a symbol reused across occurrences keeps its
-original term. -/
+original term. A term over a local that translation opened (a binder, or the proof of a
+`dite` branch) is not a term of the query's context, so it is not recorded. -/
 def recordSymbolExpr (name : String) (e : Expr) : TranslateM Unit := do
-  unless (← get).nameToExpr.contains name do
-    modify fun s => { s with nameToExpr := s.nameToExpr.insert name e }
+  let st ← get
+  if st.nameToExpr.contains name then return
+  if e.hasFVar then
+    let e ← instantiateMVars e
+    unless (Lean.collectFVars {} e).fvarIds.all st.inputLCtx.contains do return
+  modify fun s => { s with nameToExpr := s.nameToExpr.insert name e }
 
 /-- Register an emitted assertion's provenance, returning the fact id to embed in
 its `:named` attribute. -/
@@ -283,6 +476,89 @@ def withBoundVar {α : Type} (fvar : FVarId) (name : String) (k : TranslateM α)
   let prev := (← get).boundVars
   modify fun s => { s with boundVars := s.boundVars.insert fvar name }
   try k finally modify fun s => { s with boundVars := prev }
+
+/-- Record `fvar`, an SMT `let` variable, as standing for `value` during `k`. -/
+def withLetValue {α : Type} (fvar : FVarId) (value : LetValue) (k : TranslateM α) :
+    TranslateM α := do
+  let prev := (← get).letValues
+  modify fun s => { s with letValues := s.letValues.insert fvar value }
+  try k finally modify fun s => { s with letValues := prev }
+
+/-- Run `k`, which translates the body of a closure's defining axiom: every `let`
+variable in scope is then a parameter of the closure, not its value. -/
+def withCapturedLets {α : Type} (k : TranslateM α) : TranslateM α := do
+  let prev := (← get).letValues
+  if prev.isEmpty then return ← k
+  let captured := prev.fold (fun m id v => m.insert id { v with captured := true }) {}
+  modify fun s => { s with letValues := captured }
+  try k finally modify fun s => { s with letValues := prev }
+
+/-- `e` with the SMT `let` variables in scope replaced by their values. A captured variable
+stays: its value does not hold in a closure's defining axiom. -/
+def expandLets (e : Expr) : TranslateM Expr := do
+  let lets := (← get).letValues
+  if lets.isEmpty || !e.hasFVar then return e
+  return e.replace fun
+    | .fvar id => (lets.get? id).bind fun v => if v.captured then none else some v.expanded
+    | _ => none
+
+/-- `e` without metadata, and, while it is a `let` variable, its value. Subterms keep
+their `let` variables. Opening a captured variable is recorded, so the translator can
+refuse a handler result that needed its value. -/
+partial def openLet (e : Expr) : TranslateM Expr := do
+  let e := e.consumeMData
+  let .fvar id := e | return e
+  let some v := (← get).letValues.get? id | return e
+  if v.captured then
+    modify fun s => { s with openedCaptured := s.openedCaptured.push id }
+  openLet v.value
+
+/-- Run `k` and return the captured `let` variables it opened directly. -/
+def trackingOpenedLets {α : Type} (k : TranslateM α) : TranslateM (α × Array FVarId) := do
+  let outer := (← get).openedCaptured
+  modify fun s => { s with openedCaptured := #[] }
+  try
+    let result ← k
+    return (result, (← get).openedCaptured)
+  finally modify fun s => { s with openedCaptured := outer }
+
+/-- `args` with the values of the `let` variables that satisfy `pick` substituted, or `none`
+if none occurs. The substitution repeats, since a captured value may mention variables
+captured by an enclosing closure. -/
+def substituteLets? (args : Array Expr) (pick : FVarId → LetValue → Bool) :
+    TranslateM (Option (Array Expr)) := do
+  let lets := (← get).letValues
+  if lets.isEmpty then return none
+  let picked : Expr → Option Expr
+    | .fvar id => (lets.get? id).bind fun v => if pick id v then some v.expanded else none
+    | _ => none
+  -- `find?` visits a shared subterm once; `hasAnyFVar` does not.
+  let mentions (arg : Expr) : Bool := (arg.find? (picked · |>.isSome)).isSome
+  unless args.any mentions do return none
+  let mut args := args
+  while args.any mentions do
+    args := args.map (·.replace picked)
+  return some args
+
+/-- The captured `let` variables `args` mention. -/
+def capturedLetsIn (args : Array Expr) : TranslateM (Array FVarId) := do
+  let lets := (← get).letValues
+  if lets.isEmpty then return #[]
+  let fvars := args.foldl (fun acc arg => Lean.collectFVars acc arg) {}
+  return fvars.fvarIds.filter fun id => (lets.get? id).any (·.captured)
+
+/-- The `let` variables in scope keyed by their expanded values: the uncaptured ones, and
+the captured ones too if `captured`. -/
+def letVarsByValue (captured := false) : TranslateM (Std.HashMap Expr FVarId) := do
+  let mut vars := {}
+  for (id, v) in (← get).letValues do
+    if captured || !v.captured then vars := vars.insert v.expanded id
+  return vars
+
+/-- `e` with each subterm that is a value in `vars` replaced by its `let` variable, which
+translates as the variable's SMT name. -/
+def collapseLets (vars : Std.HashMap Expr FVarId) (e : Expr) : Expr :=
+  if vars.isEmpty then e else e.replace fun sub => (vars.get? sub).map mkFVar
 
 /-- The SMT variable name for `fvar` if it is a bound quantifier variable. -/
 def boundVar? (fvar : FVarId) : TranslateM (Option String) := do

@@ -1,52 +1,23 @@
 import Lean
 import Crush.SMT.Syntax
 import Crush.Translation.Monad
-open Lean Elab Meta
+import Crush.Translation.Instances
 
 /-!
 # User-extensible translation: handlers and head-indexed lowerings
 
-This is lean-crush's central new capability. A user annotates a Lean declaration
-with a metaprogram describing how to translate a matched `Expr` into SMT. Handlers
-are ordinary Lean terms of type `TranslationHandler`, evaluated **at elaboration
-time** (via `evalConst`) when the tactic runs. This means the "SMT code" is
-produced *programmatically*, with the full power of `MetaM` and recursion back
-into the default translator, rather than being a fixed table baked into the tool.
+Register metaprograms for general term translation, head-indexed lowerings,
+result-indexed lowerings, and sort translation. Handlers receive elaborated spines
+and recursive translation callbacks; `none` defers to the next applicable handler.
+General term handlers have first refusal, and priorities order each registry.
 
-Four extension surfaces are provided:
-
-1. `@[crush_translate]` on a `def h : TranslationHandler` — the general form. `h`
-   inspects the head `Expr` and either returns `some smtTerm` or defers (`none`).
-
-2. `@[crush_lower Target.constant]` on a `def h : LoweringHandler` — the targeted
-   form. The registry dispatches `h` only for applications of `Target.constant`,
-   so the handler can focus on argument validation and SMT construction without
-   matching every term itself. Multiple lowerings for one head use priorities.
-
-3. `@[crush_lower_result Target.type]` on a `def h : LoweringHandler` — the
-   result-indexed form. It dispatches on the immediate result head when one is
-   present, or peels a syntactic dependent function type to find its codomain
-   head. Register named aliases separately when both forms must be handled; the
-   built-in decision lowering registers both `Decidable` and `DecidableEq`.
-
-4. `crush_map`/`crush_map_sort` macros (see `Crush/Translation/Builtins.lean`) —
-   sugar for the common cases of "map this constant to this SMT symbol/sort", which
-   desugar to a `TranslationHandler`.
-
-A handler receives:
-* the instantiated expression's syntactic head,
-* its original elaborated argument spine,
-* callbacks `emitSort`/`emitTerm` to recurse,
-all bundled in `TranslationCtx`. Handlers are tried in priority order; the first
-returning `some` wins within that dispatch layer. The translator does not
-weak-head-normalize the term before constructing this context; a handler that
-needs reduction must request it through `MetaM`. If no extension claims the
-term, the default structural translator runs.
-
-Sort handlers are additionally offered the weak-head-normalized type when the
-un-normalized one is declined, so a handler may be registered against either an alias
-or its expansion.
+Term dispatch preserves the syntactic head. Result dispatch uses the immediate type
+head or a syntactic dependent codomain, so aliases remain distinct keys. Sort handlers
+also see the weak-head-normalized type after declining the original. These extensions
+are part of the trusted translation boundary under the trusting discharge policies.
 -/
+
+open Lean Elab Meta
 
 namespace Crush
 
@@ -62,12 +33,16 @@ structure TranslationCtx where
   args      : Array Expr
   /-- Recurse into a subterm, producing an SMT term. -/
   emitTerm  : Expr → TranslateM SMT.Term
-  /-- Recurse into a type, producing an SMT sort. -/
+  /-- The SMT sort of a type. A lookup only: a sort handler's result decides its encoding. -/
   emitSort  : Expr → TranslateM SMT.SSort
   /-- Ensure a declaration (declare-fun/sort/datatype) is emitted for `key`,
       generating it via the supplied thunk on first request. Returns the symbol. -/
   declare   : (key : String) → (hint : String) →
                 (String → TranslateM (Array SMT.Command)) → TranslateM String
+  /-- A term without metadata, and if it is a variable standing for a shared `let`
+      value, that value. Subterms keep their `let` variables, so translating them keeps
+      the sharing. Generated lowerings open each subterm their pattern inspects. -/
+  openLet   : Expr → TranslateM Expr := TranslateM.openLet
 
 /-- A user translation handler. Returns `some t` to claim the term, or `none` to
 defer to the next handler / the default translator. Runs in `TranslateM`, so it
@@ -90,22 +65,14 @@ private def unpackHandlers (cached : Array Dynamic) : Array TranslationHandler :
 private def packHandlers (handlers : Array TranslationHandler) : Array Dynamic :=
   handlers.map fun handler => Dynamic.mk handler
 
-/-- Whether argument `i` is the ambient global instance selected by typeclass synthesis.
-
-Local instances are disabled while synthesizing the baseline; otherwise a local
-override would compare equal to itself. A scoped or imported high-priority global
-instance still becomes the baseline. Therefore, a lowering that models one particular
-library dictionary should use `hasExpectedInstance` instead. -/
+/-- Whether argument `i` is the fixed library instance of an operator supported by
+the structural translator. Unsupported operations return `false`. Extension
+lowerings should use `hasExpectedInstance` to specify the dictionary they model. -/
+@[deprecated "Use `hasExpectedInstance` with the exact dictionary your lowering implements; \
+  `hasCanonicalInstance` supports only built-in operators." (since := "2026-10-20")]
 def TranslationCtx.hasCanonicalInstance (ctx : TranslationCtx) (i : Nat) :
     TranslateM Bool := do
-  let some inst := ctx.args[i]? | return false
-  let instTy ← inferType inst
-  try
-    let lctx ← getLCtx
-    let canonical ← withLCtx lctx {} do synthInstance instTy
-    isDefEqReadOnly inst canonical
-  catch _ =>
-    return false
+  return ← hasExpectedOverloadInstance (mkAppN ctx.fn ctx.args) i
 
 /-- Whether argument `i` is definitionally equal to the exact instance dictionary
 whose semantics a lowering implements. This is the sound check for assigning a fixed
@@ -113,7 +80,7 @@ library operation its SMT meaning, even when users register higher-priority inst
 def TranslationCtx.hasExpectedInstance
     (ctx : TranslationCtx) (i : Nat) (expected : Expr) : TranslateM Bool := do
   let some actual := ctx.args[i]? | return false
-  isDefEqReadOnly actual expected
+  isDefEqRigid actual expected
 
 /-- Whether argument `i` has the given declaration head.
 
@@ -125,17 +92,23 @@ def TranslationCtx.hasInstanceHead (ctx : TranslationCtx) (i : Nat) (expected : 
   | some actual => actual.getAppFn.isConstOf expected
   | none => false
 
-/-- A user **sort** handler: claims a Lean *type* and maps it to an SMT sort. The
+/-- A user **sort** handler: claims a Lean *type* and chooses its SMT encoding. The
 `fn`/`args` of the `TranslationCtx` are the type's head constant and its arguments
-(`Map`, `#[Int, Bool]`), and `emitSort` recurses into the argument types. Returns
-`some s` to claim the type, `none` to defer.
+(`Map`, `#[Int, Bool]`), and `emitSort` looks up the sorts of other types. Returns
+`some enc` to claim the type, `none` to defer.
 
 This is the sort-level counterpart to `TranslationHandler`, needed to retarget a
 Lean type to a *theory* sort — e.g. encoding a finite map as SMT's `(Array K V)`
 rather than an uninterpreted datatype. Without it a user could remap a type's
 operations but not the type itself, so `(select m k)` would be applied to a
-datatype-sorted `m` and the script would be ill-sorted. -/
-abbrev SortHandler := TranslationCtx → TranslateM (Option SMT.SSort)
+datatype-sorted `m` and the script would be ill-sorted.
+
+`.sameAs T` shares `T`'s encoding, validity predicate included. `.full s` claims that every
+value of `s` stands for a value of the type. `.totalMap key value lookup` encodes a map as
+an SMT array read by `lookup`; Crush adds its guard. Lean passes values between definitionally
+equal types freely, so Crush refuses an encoding that gives a sort they share a different
+meaning. -/
+abbrev SortHandler := TranslationCtx → TranslateM (Option SortEncoding)
 
 instance : TypeName SortHandler := unsafe (TypeName.mk _ ``SortHandler)
 
@@ -227,15 +200,8 @@ def hasTranslationHandlers : TranslateM Bool := do
 
 /-! ## Head-indexed lowerings (`@[crush_lower target]`)
 
-The general handler extension above intentionally permits dynamic matching, but it
-requires every handler to inspect every translated term. Lowerings cover the common
-case where one Lean constant has a custom SMT encoding: the persistent extension is
-indexed by the head constant, so only relevant callbacks are evaluated.
-
-General handlers run before targeted lowerings in `emitTerm`, preserving the original
-contract that `@[crush_translate]` can override every built-in mapping. Within the
-targeted registry, higher priority runs first, so applications can override a default
-lowering with `@[crush_lower Target high]`.
+Index callbacks by the application head. General handlers retain first refusal;
+higher-priority targeted handlers run before defaults for that head.
 -/
 
 /-- Serializable entry for one head-indexed lowering. -/
@@ -314,12 +280,9 @@ opaque getLoweringsFor (head : Name) : TranslateM (Array LoweringHandler)
 
 /-! ## Result-indexed lowerings (`@[crush_lower_result target]`)
 
-Some operations have no stable application head to register: a generated
-decision procedure may be a lambda or an auxiliary declaration. Its result family
-is stable, however. This registry first uses the immediate head of the term's type.
-If the type is syntactically a dependent `∀`, it peels the binders and uses the
-codomain head. A named alias is therefore a distinct dispatch key and should also
-be registered when callers may retain that alias in the inferred type. -/
+Dispatch by the immediate result head or the codomain of a syntactic dependent
+function type. Register named aliases separately when they must also be recognized.
+-/
 
 initialize crushResultLoweringExt :
     SimplePersistentEnvExtension LoweringEntry (NameMap (Array HandlerEntry)) ←
@@ -386,8 +349,9 @@ def hasResultLowerings : TranslateM Bool := do
 
 /-! ## Sort handlers (`@[crush_translate_sort]`)
 
-The sort-level counterpart of the above, with an independent extension so a sort
-handler and a term handler for the same type do not interfere. -/
+Use an independent registry so term and sort handlers for the same type do not
+interfere.
+-/
 
 initialize crushTranslateSortExt :
     SimplePersistentEnvExtension HandlerEntry (Array HandlerEntry) ←
