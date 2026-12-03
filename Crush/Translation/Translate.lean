@@ -2538,9 +2538,10 @@ mutual
     | cond _ b t e =>
       return some (smt| (ite $(← emitTerm b) $(← emitTerm t) $(← emitTerm e)))
     | _ =>
+      -- An arrow from a type that is not a proposition is a quantifier whose variable is
+      -- not used: it goes on to the quantifier case below.
       if e.isArrow then
-        let some t ← tryImplication e | return none
-        return some t
+        if let some t ← tryImplication e then return some t
       match e with
       | .forallE _ ty body _ =>
         if (← isProp ty) then
