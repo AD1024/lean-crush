@@ -140,7 +140,8 @@ After a failure with the older image's Clang headers, rebuild `lean-crush-evals`
 using the updated Dockerfile above before resuming in a new container; shell
 exports in the old container are not required.
 
-The implementation-effort table is generated separately, without measuring VCs:
+The implementation-effort tables, for Alethe and for CPC, are counted from the
+source without measuring VCs. The figures step writes them; this prints them:
 
 ```sh
 docker run --rm --init \
@@ -175,8 +176,11 @@ bash run-experiments.sh
 
 Writes `BenchmarkResults/experiments-<stamp>/` holding `curated/`, `corpora/`,
 `plean/` and `figures/`. Every lane the paper reports is measured: Auto, Duper,
-`grind`, lean-smt, and Crush's trusted, strict-Alethe and portfolio lanes. The
-LeanHammer lane (`hammer`) is measured too.
+`grind`, lean-smt, and Crush's trusted, strict and portfolio lanes. The strict
+lane counts certificate replay alone and the portfolio is Crush's default mode,
+which adds core-guided reconstruction; the certificate is CPC (`crush-cpc`), and the strict Alethe lane
+of the tagged version (`crush-alethe`) is measured only when `CRUSH_MODES` names
+`alethe`. The LeanHammer lane (`hammer`) is measured too.
 
 | Option | Meaning |
 |---|---|
@@ -194,7 +198,7 @@ LeanHammer lane (`hammer`) is measured too.
 | `SOLVER` | `cvc5` | lean-smt cannot run under z3, so the run refuses anything else |
 | `TIMEOUT` | `5` | Per-query solver seconds |
 | `PREPROCESS` | `none` | Preprocessing every Loom/Velvet lane gets: `none` or `loom` (Loom's simp set first) |
-| `CRUSH_MODES` | `verify alethe portfolio` | Adjustable for Curated/corpora; fixed for shared PLean |
+| `CRUSH_MODES` | `verify cpc portfolio` | Adjustable for Curated/corpora; shared PLean takes this set, with or without `alethe` |
 | `CURATED_TREES` | `BenchmarkResults/curated-trees` | One Lake build per Curated branch |
 | `SMT_TREE_ROOT` | `BenchmarkResults/trees` | lean-smt and LeanHammer worktrees, one per corpus |
 | `Z3_BIN`, `CVC5_BIN` | from `PATH` | Pin the solver binaries |
@@ -230,7 +234,8 @@ it covers.
 Coverage figures: `coverage.pdf`, `coverage-table.pdf`, `outcomes.pdf`,
 `coverage-over-time-<suite>.pdf`. Reconstruction figures: `reconstruction.pdf`,
 `reconstruction-table.pdf`, `reconstruction-failures{,-table}.pdf`,
-`reconstruction-over-time-<suite>.pdf`, `alethe-replay-scaling-<suite>.pdf`,
+`reconstruction-over-time-<suite>.pdf`, `cpc-replay-scaling-<suite>.pdf` (and
+`alethe-replay-scaling-<suite>.pdf` when the strict Alethe lane was measured),
 `phase-breakdown.pdf`. Plus `tables.md`, from which the recorded tables in
 [`BENCHMARKS.md`](../BENCHMARKS.md) are taken.
 
@@ -247,10 +252,10 @@ MEASUREMENTS_ROOT=/tmp/eval bash scripts/render-paper-artifacts.sh out/
 `run-experiments.sh` calls these; use them directly when iterating.
 
 ```sh
-PROFILES="crush-verify crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt hammer" \
+PROFILES="crush-verify crush-cpc crush-portfolio smt-only grind-only duper-only auto-smt hammer" \
 OUT_DIR=<dir>/curated bash scripts/benchmark-curated.sh
 
-RUN_CURATED=false RUN_SMT=true RUN_HAMMER=true CRUSH_MODES="verify alethe portfolio" \
+RUN_CURATED=false RUN_SMT=true RUN_HAMMER=true CRUSH_MODES="verify cpc portfolio" \
 OUT_DIR=<dir>/corpora bash scripts/benchmark-corpora.sh
 
 bash run-experiments.sh --suites plean --skip_figures --out <dir>
@@ -259,8 +264,10 @@ bash run-experiments.sh --suites plean --skip_figures --out <dir>
 Each writes one directory holding `measurements.tsv`, `profile-events.tsv` and
 the reports regenerated from them, including `failures.tsv`,
 `failure-reasons.tsv` and `head-to-head-reasons.tsv`; `explain-wins.py`
-summarizes the last two across suites. A dataset is just those directories side by
-side, which is why no merge step exists.
+summarizes the last two across suites. `leanhammer-plus-crush.tsv` counts, per
+suite and Crush lane, the VCs Crush proves and LeanHammer does not, and
+`leanhammer-plus-crush-vcs.tsv` lists them. A dataset is just those directories
+side by side, which is why no merge step exists.
 
 The curated suite keeps one backend per branch of
 [Lean-SMT-Benchmarks](https://github.com/AD1024/Lean-SMT-Benchmarks), so that no
@@ -273,7 +280,7 @@ backend's dependencies reach another's environment:
 | `auto` | `auto-smt` (lean-auto translating to SMT-LIB and querying cvc5) | `e4f8b0cade774a6d0e766fa51736ac3e0a61f3af` |
 | `duper` | `duper-only` | `57b04df805a28fa985cc414de5d1e43c728865fc` |
 | `lean-smt` | `smt-only` | `ecd10eb07e1c4bcc693c114882a20b7b0e0ff396` |
-| `crush` | `crush-verify`, `crush-core`, `crush-alethe`, `crush-portfolio` | `84227919d3bfdb5b6e840a5e810800b4cfa8b908` |
+| `crush` | `crush-verify`, `crush-core`, `crush-alethe`, `crush-cpc`, `crush-portfolio` | `84227919d3bfdb5b6e840a5e810800b4cfa8b908` |
 
 These are the revisions used in the experiments and recorded again in the
 2026-10-15 reproduction log. The runner uses these commits even if the upstream

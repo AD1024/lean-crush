@@ -32,7 +32,7 @@ REPEATS="${REPEATS:-1}"
 TIMEOUT="${TIMEOUT:-5}"
 DUPER_TIMEOUT="${DUPER_TIMEOUT:-5}"
 SOLVER="${SOLVER:-cvc5}"
-CRUSH_MODES="${CRUSH_MODES:-verify core alethe portfolio}"
+CRUSH_MODES="${CRUSH_MODES:-verify core alethe cpc portfolio}"
 CRUSH_PROFILE="${CRUSH_PROFILE:-true}"
 CRUSH_TRACE_INST="${CRUSH_TRACE_INST:-false}"
 CRUSH_TRACE_REPLAY="${CRUSH_TRACE_REPLAY:-false}"
@@ -135,7 +135,7 @@ fi
 crush_lane_trust() {
   case "$1" in
     crush-verify) printf 'trust\n' ;;
-    crush-core|crush-alethe|crush-portfolio) printf 'reconstruct\n' ;;
+    crush-core|crush-alethe|crush-cpc|crush-portfolio) printf 'reconstruct\n' ;;
     *) printf '%s\n' '-' ;;
   esac
 }
@@ -144,8 +144,20 @@ crush_lane_reconstruct() {
   case "$1" in
     crush-core) printf 'core\n' ;;
     crush-alethe) printf 'alethe\n' ;;
+    crush-cpc) printf 'cpc\n' ;;
+    # Crush's default mode: CPC replay, then core-guided reconstruction, then a
+    # retry with an Alethe certificate.
     crush-verify|crush-portfolio) printf 'auto\n' ;;
     *) printf '%s\n' '-' ;;
+  esac
+}
+
+# A strict lane counts certificate replay alone: no fallback, and no closing a
+# VC before the solver runs.
+crush_lane_fallback() {
+  case "$1" in
+    crush-alethe|crush-cpc) printf 'false\n' ;;
+    *) printf 'true\n' ;;
   esac
 }
 
@@ -153,7 +165,7 @@ CRUSH_LANES=()
 if is_true "$RUN_CRUSH"; then
   for mode in $CRUSH_MODES; do
     case "$mode" in
-      verify|core|alethe|portfolio)
+      verify|core|alethe|cpc|portfolio)
         CRUSH_LANES+=("crush-$mode")
         ;;
       *)
@@ -796,9 +808,7 @@ LEAN
   elif is_crush_lane "$backend"; then
     trust="$(crush_lane_trust "$backend")"
     reconstruct="$(crush_lane_reconstruct "$backend")"
-    # Only certificate replay counts in the Alethe lane; the portfolio keeps fallbacks.
-    replay_fallback=true
-    [[ "$reconstruct" != "alethe" ]] || replay_fallback=false
+    replay_fallback="$(crush_lane_fallback "$backend")"
     # The call `loom_crush` made, without the preprocessing the harness runs.
     emit_lean >> "$output" <<'LEAN'
 

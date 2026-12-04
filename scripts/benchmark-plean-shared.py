@@ -21,8 +21,10 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-LANES = ['crush-portfolio', 'crush-verify', 'crush-alethe', 'auto', 'grind', 'duper', 'smt-only',
+LANES = ['crush-portfolio', 'crush-verify', 'crush-cpc', 'auto', 'grind', 'duper', 'smt-only',
          'hammer']
+# Measured only when `--lanes` names them.
+OPTIONAL_LANES = ['crush-alethe']
 FILES = ['ClockBound', 'Consensus', 'DistributedLock', 'LockServer', 'PingPongAuto',
          'PingPongTrivial', 'RingLeader', 'ShardedKV', 'TwoPhaseCommit']
 COMMON = ['-DElab.async=false', '-DmaxHeartbeats=1000000', '-DmaxRecDepth=1000000',
@@ -50,10 +52,14 @@ def threads(lane):
 def options(lane):
     if lane.startswith('crush-'):
         trust = 'trust' if lane == 'crush-verify' else 'reconstruct'
-        replay = 'alethe' if lane == 'crush-alethe' else 'auto'
+        # A strict lane counts certificate replay alone, in its own format. The
+        # portfolio is Crush's default mode: CPC replay, then core-guided
+        # reconstruction, then a retry with an Alethe certificate.
+        strict = {'crush-alethe': 'alethe', 'crush-cpc': 'cpc'}
+        replay = strict.get(lane, 'auto')
         return ['-Dpverify.benchmark.backend=crush', '-Dcrush.backend=cvc5', '-Dcrush.timeout=5',
                 '-Dcrush.trust=' + trust, '-Dcrush.reconstruct=' + replay,
-                '-Dcrush.reconstruct.fallback=' + ('false' if lane == 'crush-alethe' else 'true'),
+                '-Dcrush.reconstruct.fallback=' + ('false' if lane in strict else 'true'),
                 '-Dcrush.inst.fuel=0', '-Dcrush.profile=true', '-Dcrush.profile.machine=true']
     # lean-auto's monomorphizer serves lean-auto, lean-smt (`+mono`) and
     # LeanHammer alike; all three skip terms it cannot handle rather than fail.
@@ -129,7 +135,7 @@ def audit(config):
     return {'policy': 'shared-backend-only-scaffolds-v2', 'identical_source_files': equal,
             'permitted_backend_and_diagnostic_adapters': different,
             'loom_smt_source_unchanged': True, 'common_lean_options': COMMON,
-            'lanes': {lane: threads(lane) + options(lane) for lane in LANES},
+            'lanes': {lane: threads(lane) + options(lane) for lane in LANES + OPTIONAL_LANES},
             'success_criterion': 'final PLean obligation proof contains no sorry; provenance reported separately',
             'timing': 'whole obligation tactic, including failed attempts; excludes VC-type logging',
             'versions': 'every backend runs in the Lean 4.32.2 environment'}
@@ -217,7 +223,8 @@ def consolidate(out):
     write_tsv(out / 'measurements.tsv', MEASURE_COLS, rows)
     write_tsv(out / 'profile-events.tsv', PROFILE_COLS, profiles)
     summary = []
-    for lane in LANES:
+    measured = {r['lane'] for r in rows}
+    for lane in LANES + [lane for lane in OPTIONAL_LANES if lane in measured]:
         selected = [r for r in rows if r['lane'] == lane]
         counts = Counter(r['message'] for r in selected)
         summary.append({'lane': lane, 'attempted': len(selected),
@@ -352,11 +359,13 @@ def main():
     parser.add_argument('--reclaim-builds', type=Path,
                         help='release this owned setup directory\'s builds after their last lane')
     parser.add_argument('--lanes', help='comma-separated lanes to measure, in the given order; '
-                        'default: all. --resume adds the rest later.')
+                        'default: every lane but the optional crush-alethe. --resume adds '
+                        'the rest later.')
     args = parser.parse_args()
     lanes = args.lanes.split(',') if args.lanes else None
-    if lanes and (set(lanes) - set(LANES) or len(set(lanes)) != len(lanes)):
-        parser.error(f'--lanes takes distinct names from: {", ".join(LANES)}')
+    known = LANES + OPTIONAL_LANES
+    if lanes and (set(lanes) - set(known) or len(set(lanes)) != len(lanes)):
+        parser.error(f'--lanes takes distinct names from: {", ".join(known)}')
     if lanes and args.reclaim_builds:
         parser.error('--reclaim-builds needs every lane; a subset leaves builds in use')
     config = json.loads(args.config.read_text())

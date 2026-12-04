@@ -70,9 +70,9 @@ if [[ ${#RUN_DIRS[@]} -eq 0 ]]; then
 fi
 
 # A figure is drawn when the lanes it needs were measured. A coverage-only run
-# has no `crush-alethe` rows, so its reconstruction figures are skipped rather
-# than drawn empty -- the same way the time figures are skipped without
-# matplotlib.
+# has no strict replay lane (`crush-alethe`, `crush-cpc`), so its
+# reconstruction figures are skipped rather than drawn empty -- the same way
+# the time figures are skipped without matplotlib.
 lanes_present() {
   local lane
   for lane in "$@"; do
@@ -88,7 +88,7 @@ lanes_present() {
 }
 
 HAVE_MODES=true
-if ! lanes_present crush-alethe crush-core; then
+if ! lanes_present crush-alethe crush-cpc crush-core; then
   HAVE_MODES=false
   printf 'note: no Crush reconstruction lanes under %s; skipping those figures\n' \
     "$MEASUREMENTS_ROOT" >&2
@@ -195,6 +195,12 @@ done
 
 printf 'Figures written to %s\n' "$OUT_DIR"
 ls "$OUT_DIR"/*.pdf 2>/dev/null | sed 's/^/  /'
+
+# End the log with what Crush adds to LeanHammer; tables.md has the same table.
+if [[ -f "$OUT_DIR/leanhammer-plus-crush.md" ]]; then
+  printf '\n'
+  cat "$OUT_DIR/leanhammer-plus-crush.md"
+fi
 
 # Say what is missing next to what was produced. A warning printed hundreds of
 # lines earlier, on stderr, reads as success once the file list scrolls past it.

@@ -49,7 +49,7 @@ profiles_out="$out_dir/profile-events.tsv"
 checkpoints="$out_dir/checkpoints.tsv"
 logs="$out_dir/logs"
 read -r -a profiles <<< \
-  "${PROFILES:-crush-verify crush-core crush-alethe crush-portfolio smt-only grind-only duper-only auto-smt hammer}"
+  "${PROFILES:-crush-verify crush-core crush-alethe crush-cpc crush-portfolio smt-only grind-only duper-only auto-smt hammer}"
 managed_repo=""
 
 runs_smt_lane=false
@@ -93,7 +93,7 @@ trap 'exit 143' TERM
 # options, so they share a branch.
 profile_branch() {
   case "$1" in
-    crush-verify|crush-core|crush-alethe|crush-portfolio) printf 'crush' ;;
+    crush-verify|crush-core|crush-alethe|crush-cpc|crush-portfolio) printf 'crush' ;;
     duper-only) printf 'duper' ;;
     auto-smt) printf 'auto' ;;
     smt-only) printf 'lean-smt' ;;
@@ -527,12 +527,16 @@ for ((profile_index = 0; profile_index < ${#profiles[@]}; profile_index++)); do
   # Crush's lanes are one branch differing only in options.
   crush_trust=""
   crush_reconstruct=""
-  # Only certificate replay counts in the Alethe lane; the portfolio keeps fallbacks.
+  # Only certificate replay counts in the strict Alethe and CPC lanes; the
+  # portfolio keeps fallbacks.
   crush_replay_fallback=true
   case "$profile" in
     crush-verify) crush_trust="trust"; crush_reconstruct="auto" ;;
     crush-core) crush_trust="reconstruct"; crush_reconstruct="core" ;;
     crush-alethe) crush_trust="reconstruct"; crush_reconstruct="alethe"; crush_replay_fallback=false ;;
+    crush-cpc) crush_trust="reconstruct"; crush_reconstruct="cpc"; crush_replay_fallback=false ;;
+    # Crush's default mode: CPC replay, then core-guided reconstruction, then a
+    # retry with an Alethe certificate.
     crush-portfolio) crush_trust="reconstruct"; crush_reconstruct="auto" ;;
   esac
   for case_name in "${case_names[@]}"; do
@@ -741,6 +745,7 @@ awk -F '\t' -v repeats="$repeats" '
     reportPair("grind", "grind-only", "crush-portfolio")
     reportPair("core", "crush-core", "crush-portfolio")
     reportPair("alethe", "crush-alethe", "crush-portfolio")
+    reportPair("cpc", "crush-cpc", "crush-portfolio")
     reportPair("lean-smt", "smt-only", "crush-portfolio")
     reportPair("smt-alethe", "smt-only", "crush-alethe")
     reportPair("leanhammer", "hammer", "crush-portfolio")

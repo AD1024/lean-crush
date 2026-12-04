@@ -24,6 +24,7 @@ LANE_LABELS = {
     "crush-verify": "Crush (trusted SMT)",
     "crush-core": "Crush w/ Core",
     "crush-alethe": "Crush w/ Alethe",
+    "crush-cpc": "Crush w/ CPC",
     "crush-portfolio": "Crush w/ UNSAT Core+Alethe",
     "smt-only": "lean-smt",
     "hammer": "LeanHammer",
@@ -95,14 +96,15 @@ LANE_ORDER = (
     "crush-verify",
     "crush-core",
     "crush-alethe",
+    "crush-cpc",
     "crush-portfolio",
     "grind-only",
     "grind",
 )
 
-# Same palette. The three lanes that share the reconstruction figure --
-# smt-only, crush-alethe, crush-portfolio -- take green, orange, and blue so
-# they are the maximally separated triple.
+# Same palette. The lanes that share the reconstruction figure -- smt-only, a
+# strict Crush lane (crush-alethe or crush-cpc), crush-portfolio -- take green,
+# orange or vermilion, and blue so they stay well separated.
 LANE_COLORS = {
     "auto": "#E69F00",
     "auto-smt": "#E69F00",
@@ -114,9 +116,24 @@ LANE_COLORS = {
     "crush-verify": "#3A3A3A",
     "crush-core": "#8C6BB1",
     "crush-alethe": "#E69F00",
+    "crush-cpc": "#D55E00",
     "crush-portfolio": "#0072B2",
     "grind-only": "#56B4E9",
     "grind": "#56B4E9",
+}
+
+# The combined lane replays a certificate and falls back to core-guided
+# reconstruction. Its name says which certificate: CPC, or Alethe in data
+# recorded before CPC replay.
+PORTFOLIO_LABELS = {
+    "cpc": "Crush w/ CPC+Core",
+    "alethe": "Crush w/ UNSAT Core+Alethe",
+}
+
+# Certificate formats: display name and the strict Crush lane that replays it.
+REPLAY_FORMATS = {
+    "alethe": ("Alethe", "crush-alethe"),
+    "cpc": ("CPC", "crush-cpc"),
 }
 
 PHASE_COLORS = {
@@ -201,6 +218,7 @@ OUTPUTS = (
     "reconstruction-comparison",
     "phase-breakdown",
     "alethe-replay-scaling",
+    "cpc-replay-scaling",
 )
 
 
@@ -249,6 +267,39 @@ def unique_rows(
                 "pass only one result directory for that suite and lane"
             )
     return list(indexed.values())
+
+
+def name_portfolio(result_dirs: list[Path]) -> None:
+    """Name the combined lane after the certificate format these runs replayed."""
+    replayed_cpc = any(
+        row.get("outcome") == "cpc-reconstructed"
+        for row in read_tsv(result_dirs, "outcome-summary.tsv")
+    )
+    LANE_LABELS["crush-portfolio"] = PORTFOLIO_LABELS[
+        "cpc" if replayed_cpc else "alethe"
+    ]
+
+
+def portfolio_note(outcomes: list[dict[str, str]]) -> str:
+    """How the combined lane's calls were closed, for runs that replayed CPC.
+
+    The lane is Crush's default mode, which ends with a retry on an Alethe
+    certificate. The label names CPC and core, so say what the retry closed.
+    """
+    closed: dict[str, int] = defaultdict(int)
+    for row in outcomes:
+        if row.get("lane") == "crush-portfolio":
+            closed[row["outcome"]] += int(row["events"])
+    if not closed["cpc-reconstructed"]:
+        return ""
+    return (
+        f"`{label_lane('crush-portfolio')}` is Crush's default mode: CPC "
+        "replay, then core-guided reconstruction, then a retry with an Alethe "
+        f"certificate. Of its solver calls, CPC replay closed "
+        f"{closed['cpc-reconstructed']}, core-guided reconstruction "
+        f"{closed['core-reconstructed']}, and the Alethe retry "
+        f"{closed['alethe-reconstructed']}.\n\n"
+    )
 
 
 def lane_sort_key(lane: str) -> tuple[int, str]:
@@ -306,10 +357,17 @@ def reconstruction_denominators(row: dict[str, str]) -> tuple[int, int]:
 # cohort, which drops goals closed by checked pre-SMT reconstruction or a
 # selected fact -- those carry a proof too, so plotting them understates the
 # lane.
-CHECKED_FIELDS = ("core_checked", "alethe_checked", "portfolio_checked")
+# One field per lane of RECONSTRUCTION_FIELD_LANES, in its order.
+RECONSTRUCTION_FIELD_LANES = (
+    "crush-core", "crush-alethe", "crush-cpc", "crush-portfolio"
+)
+CHECKED_FIELDS = (
+    "core_checked", "alethe_checked", "cpc_checked", "portfolio_checked"
+)
 REPLAY_FIELDS = (
     "core_reconstructed",
     "alethe_reconstructed",
+    "cpc_reconstructed",
     "portfolio_reconstructed",
 )
 
@@ -750,7 +808,7 @@ def plot_reconstruction(rows: list[dict[str, str]], path: Path) -> None:
     names, checked = reconstruction_fields(rows)
     # Named from LANE_LABELS so the reconstruction figures, the tables, and
     # the comparison agree on what each mode is called.
-    lanes = ("crush-core", "crush-alethe", "crush-portfolio")
+    lanes = RECONSTRUCTION_FIELD_LANES
     keep = measured_fields(rows, names)
     fields = tuple(
         (names[i], LANE_LABELS[lanes[i]], LANE_COLORS[lanes[i]]) for i in keep
@@ -856,8 +914,8 @@ def plot_reconstruction_comparison(
         "Checked proof reconstruction by tool",
         (
             "Kernel-checked reconstruction success for lean-smt, Crush's strict "
-            "Alethe lane, and Crush's reconstruction portfolio over the VC "
-            "identities that all three lanes attempted."
+            "certificate lanes, and Crush's reconstruction portfolio over the VC "
+            "identities that every compared lane attempted."
         ),
     )
     elements.append(text(42, 42, "Checked proof reconstruction", "title"))
@@ -1017,7 +1075,7 @@ def plot_failures(
         text(
             42,
             66,
-            "One pie per corpus; slices aggregate Core, Alethe, and Portfolio records",
+            "One pie per corpus; slices aggregate every reconstruction lane's records",
             "subtitle",
         )
     )
@@ -1199,11 +1257,12 @@ def linear_fit(
 
 
 def averaged_scaling(
-    rows: list[dict[str, str]],
+    rows: list[dict[str, str]], lane: str = "crush-alethe"
 ) -> dict[str, list[tuple[str, float, float, float]]]:
+    """Per-VC averages of one strict lane's replays, so each VC counts once."""
     samples: dict[tuple[str, str], list[tuple[float, float, float]]] = defaultdict(list)
     for row in rows:
-        if row["lane"] != "crush-alethe":
+        if row["lane"] != lane:
             continue
         samples[(row["suite"], row["vc_key"])].append(
             (
@@ -1229,9 +1288,10 @@ def averaged_scaling(
 
 
 def plot_scaling(
-    rows: list[dict[str, str]], path: Path, replay_axis: str
+    rows: list[dict[str, str]], path: Path, replay_axis: str, name: str = "alethe"
 ) -> None:
-    grouped = averaged_scaling(rows)
+    display, lane = REPLAY_FORMATS[name]
+    grouped = averaged_scaling(rows, lane)
     suites = sorted(grouped)
     width = 1120
     panel_height = 330
@@ -1239,16 +1299,16 @@ def plot_scaling(
     elements = svg_open(
         width,
         height,
-        "Alethe replay scaling",
-        "Replay time compared with parsed Alethe command count for successful replays.",
+        f"{display} replay scaling",
+        f"Replay time compared with parsed {display} command count for successful replays.",
     )
-    elements.append(text(42, 42, "Alethe replay scaling", "title"))
+    elements.append(text(42, 42, f"{display} replay scaling", "title"))
     axis_note = "logarithmic replay-time axis" if replay_axis == "log" else "linear axes"
     elements.append(
         text(
             42,
             66,
-            f"Successful strict Alethe replays, averaged per VC; {axis_note}",
+            f"Successful strict {display} replays, averaged per VC; {axis_note}",
             "subtitle",
         )
     )
@@ -1316,7 +1376,7 @@ def plot_scaling(
         elements.append(line(left, chart_bottom, width - right, chart_bottom, "axis-line"))
         elements.append(line(left, chart_top, left, chart_bottom, "axis-line"))
         elements.append(
-            text(width / 2, chart_bottom + 43, "Parsed Alethe commands", "axis", "middle")
+            text(width / 2, chart_bottom + 43, f"Parsed {display} commands", "axis", "middle")
         )
         y_label = "Replay time (ms, log10)" if replay_axis == "log" else "Replay time (ms)"
         elements.append(
@@ -1339,7 +1399,7 @@ def plot_scaling(
                     map_x(commands),
                     map_y(replay_ms),
                     3.4,
-                    LANE_COLORS["crush-alethe"],
+                    LANE_COLORS[lane],
                     tooltip,
                 )
             )
@@ -1347,9 +1407,9 @@ def plot_scaling(
 
 
 def scaling_summary_rows(
-    scaling_rows: list[dict[str, str]],
+    scaling_rows: list[dict[str, str]], lane: str = "crush-alethe"
 ) -> list[list[object]]:
-    grouped = averaged_scaling(scaling_rows)
+    grouped = averaged_scaling(scaling_rows, lane)
     output: list[list[object]] = []
     for suite, values in sorted(grouped.items()):
         xs = [value[1] for value in values]
@@ -1376,19 +1436,77 @@ def scaling_summary_rows(
     return output
 
 
+def write_leanhammer_plus_crush(stream, rows: list[dict[str, str]]) -> None:
+    """What each Crush lane adds to LeanHammer, per corpus and summed."""
+    stream.write("## LeanHammer plus Crush\n\n")
+    stream.write(
+        "`Added by Crush` counts the VCs the Crush lane proves and LeanHammer "
+        "does not. `LeanHammer or Crush` counts the VCs at least one of the "
+        "two proves. Both are counted from the two lanes' own runs on the "
+        "same VCs: no run combines the tools. An `All` row sums the corpora "
+        "above it. The trusted lane closes a VC on the solver's verdict "
+        "without a proof term, so its rows say what the solver adds, not "
+        "what a checked proof adds.\n\n"
+    )
+    counted = (
+        "matched_vcs",
+        "leanhammer_solved",
+        "crush_solved",
+        "both_solved",
+        "added_by_crush",
+        "leanhammer_only_solved",
+        "neither_solved",
+        "combined_solved",
+    )
+    table: list[list[object]] = []
+    # The lane that returns a kernel-checked proof first: LeanHammer returns
+    # proofs too, so that is the like comparison.
+    lanes = {row["crush_lane"] for row in rows}
+    for lane in sorted(lanes, key=lambda lane: (lane != "crush-portfolio", lane)):
+        total = dict.fromkeys(counted, 0)
+        for row in sorted(
+            (row for row in rows if row["crush_lane"] == lane),
+            key=lambda item: item["suite"],
+        ):
+            for name in counted:
+                total[name] += int(row[name])
+            table.append(
+                [label_lane(lane), row["suite"], *(row[name] for name in counted)]
+            )
+        table.append([label_lane(lane), "All", *(total[name] for name in counted)])
+    write_markdown_table(
+        stream,
+        [
+            "Crush lane",
+            "Corpus",
+            "VCs",
+            "LeanHammer",
+            "Crush",
+            "Both",
+            "Added by Crush",
+            "LeanHammer only",
+            "Neither",
+            "LeanHammer or Crush",
+        ],
+        table,
+    )
+
+
 def write_tables(
     path: Path,
     result_dirs: list[Path],
     headline: list[dict[str, str]],
     outcomes: list[dict[str, str]],
     comparisons: list[dict[str, str]],
+    plus_crush: list[dict[str, str]],
     coverage: list[dict[str, str]],
     reconstruction: list[dict[str, str]],
     failures: list[dict[str, str]],
     comparison_reconstruction: list[dict[str, str]],
     comparison_failures: list[dict[str, str]],
     phases: list[dict[str, str]],
-    scaling: list[dict[str, str]],
+    scaling: dict[str, list[dict[str, str]]],
+    reconstruction_note: str = "",
 ) -> None:
     with path.open("w", encoding="utf-8") as stream:
         stream.write("# Benchmark Tables\n\n")
@@ -1558,6 +1676,8 @@ def write_tables(
                     )
                 ),
             )
+        if plus_crush:
+            write_leanhammer_plus_crush(stream, plus_crush)
         if coverage and not headline:
             stream.write("\n## Verification Coverage\n\n")
             stream.write(
@@ -1607,6 +1727,7 @@ def write_tables(
             )
         if reconstruction:
             stream.write("## Proof Reconstruction\n\n")
+            stream.write(reconstruction_note)
             write_markdown_table(
                 stream,
                 [
@@ -1615,6 +1736,7 @@ def write_tables(
                     "SMT cohort / verify solved",
                     "Core / SMT cohort",
                     "Alethe / SMT cohort",
+                    "CPC / SMT cohort",
                     "Portfolio / SMT cohort",
                 ],
                 (
@@ -1626,6 +1748,8 @@ def write_tables(
                         f'{row["core_reconstructed"]} / '
                         f'{reconstruction_denominators(row)[1]}',
                         f'{row["alethe_reconstructed"]} / '
+                        f'{reconstruction_denominators(row)[1]}',
+                        f'{row.get("cpc_reconstructed", "-")} / '
                         f'{reconstruction_denominators(row)[1]}',
                         f'{row["portfolio_reconstructed"]} / '
                         f'{reconstruction_denominators(row)[1]}',
@@ -1663,9 +1787,10 @@ def write_tables(
                 "Every lane in this table returns a Lean proof term, so the "
                 "rows compare checked reconstruction across tools. `lean-smt` "
                 "translates the goal, calls cvc5, and replays the Alethe "
-                "certificate; `Alethe` is Crush's strict certificate lane; and "
-                "`Portfolio` is Crush's certificate replay with its "
-                "core-directed fallback.\n\n"
+                "certificate; `Crush w/ Alethe` and `Crush w/ CPC` are Crush's "
+                "strict lanes, which count the replay of that certificate "
+                "alone; and the remaining Crush lane is certificate replay "
+                "with its core-directed fallback.\n\n"
                 "`Matched` is the exact VC-identity intersection of every "
                 "compared lane, so no lane is credited for a VC another lane "
                 "never saw. `Checked proof` counts matched VCs the lane closed "
@@ -1677,7 +1802,7 @@ def write_tables(
                 "`Certificate replay / SMT cohort` asks the narrower question "
                 "instead. Its denominator is the matched VCs whose trusted "
                 "Crush lane recorded an SMT `unsat`, and its numerator uses "
-                "each lane's own accept set, so the `Alethe` row matches the "
+                "each lane's own accept set, so a strict lane's row matches the "
                 "**Proof Reconstruction** table above. It is empty when the "
                 "run has no `crush-verify` lane.\n\n"
             )
@@ -1770,9 +1895,11 @@ def write_tables(
                     )
                 ),
             )
-        scaling_rows = scaling_summary_rows(scaling)
-        if scaling_rows:
-            stream.write("## Alethe Replay Scaling\n\n")
+        for name, (display, lane) in REPLAY_FORMATS.items():
+            scaling_rows = scaling_summary_rows(scaling.get(name, []), lane)
+            if not scaling_rows:
+                continue
+            stream.write(f"## {display} Replay Scaling\n\n")
             write_markdown_table(
                 stream,
                 [
@@ -1808,7 +1935,7 @@ def main() -> None:
         "--replay-axis",
         choices=("log", "linear"),
         default="log",
-        help="Alethe replay-time axis (default: log)",
+        help="replay-time axis of the scaling figures (default: log)",
     )
     parser.add_argument(
         "--skip-tables",
@@ -1855,7 +1982,10 @@ def main() -> None:
         need_tables or "reconstruction-comparison" in selected
     )
     need_phases = need_tables or "phase-breakdown" in selected
-    need_scaling = need_tables or "alethe-replay-scaling" in selected
+    need_scaling = need_tables or any(
+        f"{name}-replay-scaling" in selected for name in REPLAY_FORMATS
+    )
+    name_portfolio(args.result_dirs)
 
     headline = (
         unique_rows(
@@ -1892,6 +2022,15 @@ def main() -> None:
             ),
             ("suite", "baseline"),
             "comparison.tsv",
+        )
+        if need_tables
+        else []
+    )
+    plus_crush = (
+        unique_rows(
+            read_tsv(args.result_dirs, "leanhammer-plus-crush.tsv"),
+            ("suite", "crush_lane"),
+            "leanhammer-plus-crush.tsv",
         )
         if need_tables
         else []
@@ -1941,24 +2080,28 @@ def main() -> None:
         if need_phases
         else []
     )
-    scaling = (
-        read_tsv(args.result_dirs, "alethe-replay-scaling.tsv")
+    excluded = set(args.exclude_suite)
+    # Per certificate format: `alethe-replay-scaling.tsv`, `cpc-replay-scaling.tsv`.
+    scaling = {
+        name: drop_suites(
+            read_tsv(args.result_dirs, f"{name}-replay-scaling.tsv"), excluded
+        )
         if need_scaling
         else []
-    )
+        for name in REPLAY_FORMATS
+    }
 
-    excluded = set(args.exclude_suite)
     (
         headline,
         coverage,
         outcomes,
         comparisons,
+        plus_crush,
         reconstruction,
         failures,
         comparison_reconstruction,
         comparison_failures,
         phases,
-        scaling,
     ) = (
         drop_suites(rows, excluded)
         for rows in (
@@ -1966,12 +2109,12 @@ def main() -> None:
             coverage,
             outcomes,
             comparisons,
+            plus_crush,
             reconstruction,
             failures,
             comparison_reconstruction,
             comparison_failures,
             phases,
-            scaling,
         )
     )
 
@@ -1985,7 +2128,7 @@ def main() -> None:
             failures,
             comparison_reconstruction,
             phases,
-            scaling,
+            *scaling.values(),
         )
     ):
         raise SystemExit(
@@ -2002,6 +2145,7 @@ def main() -> None:
             headline,
             outcomes,
             comparisons,
+            plus_crush,
             coverage,
             reconstruction,
             failures,
@@ -2009,8 +2153,22 @@ def main() -> None:
             comparison_failures,
             phases,
             scaling,
+            portfolio_note(
+                drop_suites(
+                    read_tsv(args.result_dirs, "outcome-summary.tsv"), excluded
+                )
+            ),
         )
         generated.append(args.out_dir / "tables.md")
+        # The same section on its own, for the end of a run's log. Without a
+        # LeanHammer lane, a copy left by an earlier render is removed.
+        path = args.out_dir / "leanhammer-plus-crush.md"
+        if plus_crush:
+            with path.open("w", encoding="utf-8") as stream:
+                write_leanhammer_plus_crush(stream, plus_crush)
+            generated.append(path)
+        else:
+            path.unlink(missing_ok=True)
     coverage_plot_rows = headline or coverage
     if "coverage" in selected and coverage_plot_rows:
         path = args.out_dir / "coverage.svg"
@@ -2039,14 +2197,13 @@ def main() -> None:
         path = args.out_dir / "phase-breakdown.svg"
         plot_phases(phases, path)
         generated.append(path)
-    if (
-        "alethe-replay-scaling" in selected
-        and scaling
-        and averaged_scaling(scaling)
-    ):
-        path = args.out_dir / "alethe-replay-scaling.svg"
-        plot_scaling(scaling, path, args.replay_axis)
-        generated.append(path)
+    for name, (_, lane) in REPLAY_FORMATS.items():
+        if f"{name}-replay-scaling" in selected and averaged_scaling(
+            scaling[name], lane
+        ):
+            path = args.out_dir / f"{name}-replay-scaling.svg"
+            plot_scaling(scaling[name], path, args.replay_axis, name)
+            generated.append(path)
     for path in generated:
         print(path)
 

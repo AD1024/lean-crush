@@ -60,6 +60,16 @@ calling the solver. The optional backward rule search is controlled by
 setting in both lanes. Strict Alethe replay skips these early closures inside
 Crush so that successful tactic calls exercise certificate replay.
 
+The numbers recorded in this file are from the tagged version, where the
+certificate Crush replays is Alethe. On `tacas-evals` it is CPC, and the
+reconstruction lanes are `crush-cpc`, which counts CPC replay alone and skips
+the same early closures, and `crush-portfolio`, which is Crush's default mode
+(`crush.reconstruct "auto"`): CPC replay, then core-guided reconstruction, then
+a retry with an Alethe certificate. The **Proof Reconstruction** table says how
+many calls that retry closed. `crush-alethe` remains as an optional lane,
+measured only when `CRUSH_MODES` names `alethe`. Reports and figures name the
+lanes that were measured.
+
 On the four paper corpora (754 VCs, excluding Loom), the headline totals are
 Auto **609 (80.8%)**, Duper **396 (52.5%)**, lean-smt **427 (56.6%)**,
 `grind` **634 (84.1%)**, trusted Crush **709 (94.0%)**, and kernel-checked
@@ -386,6 +396,14 @@ parallel mode, racing its strategies as tasks. PLean gives every other lane one
 task worker (`-j1`), but LeanHammer keeps Lean's default worker count there, as
 in Curated and the corpora: with one worker, the thread waiting for the race
 holds the only slot and the strategies never start.
+
+`benchmark-report.py` also counts what each Crush lane adds to LeanHammer:
+`leanhammer-plus-crush.tsv` has, per suite, the VCs both prove, the VCs only
+Crush proves (`added_by_crush`), the VCs only LeanHammer proves, and the VCs at
+least one proves (`combined_solved`); `leanhammer-plus-crush-vcs.tsv` lists the
+added VCs with LeanHammer's failure reason and Crush's route. The figures step
+sums the paper's suites under **LeanHammer plus Crush** in `tables.md`. The
+counts compare the two lanes' own runs; no lane runs both tools.
 
 ### lean-smt
 

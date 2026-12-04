@@ -20,6 +20,7 @@ csv.field_size_limit(sys.maxsize)
 RECONSTRUCTION_LANES = (
     "crush-core",
     "crush-alethe",
+    "crush-cpc",
     "crush-portfolio",
 )
 
@@ -36,6 +37,7 @@ HAMMER_LANE = "hammer"
 RECONSTRUCTION_COMPARISON_LANES = (
     SMT_LANE,
     "crush-alethe",
+    "crush-cpc",
     "crush-portfolio",
 )
 
@@ -47,6 +49,7 @@ RECONSTRUCTION_ACCEPTED_OUTCOMES = {
         "core-reconstructed",
     },
     "crush-alethe": {"alethe-reconstructed"},
+    "crush-cpc": {"cpc-reconstructed"},
     "crush-portfolio": {
         "selected-fact",
         "pre-reconstructed",
@@ -59,7 +62,14 @@ RECONSTRUCTION_ACCEPTED_OUTCOMES = {
 
 # Lanes with a single certificate-replay route and no core-directed fallback,
 # so a replay failure is the whole failure.
-ALETHE_ONLY_LANES = frozenset({"crush-alethe", SMT_LANE})
+STRICT_REPLAY_LANES = frozenset({"crush-alethe", "crush-cpc", SMT_LANE})
+
+# The strict Crush lane of each certificate format, and the outcome its
+# replayed certificates record. The replay-scaling reports are per format.
+REPLAY_FORMATS = {
+    "alethe": ("crush-alethe", "alethe-reconstructed"),
+    "cpc": ("crush-cpc", "cpc-reconstructed"),
+}
 
 # One suite's comparison cohort: the compared lanes, their attempt rows keyed
 # by lane and VC, and the VC identities every compared lane attempted.
@@ -218,7 +228,7 @@ def failure_mode(
         if outcome == "reconstruction-failed":
             if lane == "crush-core" or replay == "not-attempted":
                 candidates.append("core-failed")
-            elif lane in ALETHE_ONLY_LANES:
+            elif lane in STRICT_REPLAY_LANES:
                 candidates.append(replay)
             else:
                 candidates.append(f"{replay}+core-failed")
@@ -613,6 +623,79 @@ def head_to_head_reason_rows(
     return [[*key, n] for key, n in sorted(counts.items(), key=lambda kv: (kv[0][:5], -kv[1]))]
 
 
+LEANHAMMER_PLUS_CRUSH_COLUMNS = [
+    "suite", "crush_lane", "matched_vcs", "leanhammer_solved", "crush_solved",
+    "both_solved", "added_by_crush", "leanhammer_only_solved",
+    "neither_solved", "combined_solved",
+]
+LEANHAMMER_PLUS_CRUSH_VC_COLUMNS = [
+    "suite", "crush_lane", "vc_key", "leanhammer_reason", "leanhammer_ms",
+    "crush_route", "crush_ms",
+]
+
+
+def leanhammer_plus_crush_rows(
+    attempts: dict[tuple[str, str, str], list[dict[str, str]]],
+    profiles: list[dict[str, str]],
+) -> tuple[list[list[object]], list[list[object]]]:
+    """What each Crush lane adds to LeanHammer, and the VCs it adds.
+
+    Counted from the two lanes' own runs: `added_by_crush` is the VCs Crush
+    proves and LeanHammer does not, and `combined_solved` is the VCs at least
+    one of them proves. No run combines the two tools.
+    """
+    profile_groups = profiles_by_vc(profiles)
+    vcs_by_lane: dict[
+        tuple[str, str], dict[str, list[dict[str, str]]]
+    ] = defaultdict(dict)
+    for (suite, lane, vc), rows in attempts.items():
+        vcs_by_lane[(suite, lane)][vc] = rows
+    summary: list[list[object]] = []
+    added_vcs: list[list[object]] = []
+    for suite in sorted({suite for suite, _ in vcs_by_lane}):
+        hammer = vcs_by_lane.get((suite, HAMMER_LANE))
+        if hammer is None:
+            continue
+        for crush_lane in ("crush-portfolio", "crush-verify"):
+            crush = vcs_by_lane.get((suite, crush_lane))
+            if crush is None:
+                continue
+            matched = sorted(set(hammer) & set(crush))
+            both = hammer_only = neither = 0
+            added: list[str] = []
+            for vc in matched:
+                hammer_solved = all_pass(hammer[vc])
+                crush_solved = all_pass(crush[vc])
+                if hammer_solved and crush_solved:
+                    both += 1
+                elif hammer_solved:
+                    hammer_only += 1
+                elif crush_solved:
+                    added.append(vc)
+                else:
+                    neither += 1
+            summary.append([
+                suite, crush_lane, len(matched), both + hammer_only,
+                both + len(added), both, len(added), hammer_only, neither,
+                both + hammer_only + len(added),
+            ])
+            for vc in added:
+                added_vcs.append([
+                    suite, crush_lane, vc,
+                    failure_reason(
+                        hammer[vc],
+                        profile_groups.get((suite, HAMMER_LANE, vc), []),
+                    ),
+                    f"{mean_milliseconds(hammer[vc]):.3f}",
+                    closing_route(
+                        crush[vc],
+                        profile_groups.get((suite, crush_lane, vc), []),
+                    ),
+                    f"{mean_milliseconds(crush[vc]):.3f}",
+                ])
+    return summary, added_vcs
+
+
 def validate_uniform_headline(
     attempts: dict[tuple[str, str, str], list[dict[str, str]]]
 ) -> None:
@@ -902,10 +985,13 @@ def outcome_rows(profiles: list[dict[str, str]]) -> list[list[object]]:
     ]
 
 
-def alethe_scaling_rows(profiles: list[dict[str, str]]) -> list[list[object]]:
+def replay_scaling_rows(
+    profiles: list[dict[str, str]], outcome: str
+) -> list[list[object]]:
+    """One row per replayed certificate of the format that records `outcome`."""
     output: list[list[object]] = []
     for row in profiles:
-        if row["outcome"] != "alethe-reconstructed":
+        if row["outcome"] != outcome:
             continue
         metrics = parse_numeric_map(row.get("metrics", ""))
         phases = parse_numeric_map(row["phases"])
@@ -970,7 +1056,7 @@ def fit_columns(xs: list[float], ys: list[float], scale: float) -> list[str]:
     ]
 
 
-def alethe_scaling_summary_rows(
+def replay_scaling_summary_rows(
     scaling: list[list[object]],
 ) -> list[list[object]]:
     grouped: dict[tuple[str, str], list[list[object]]] = defaultdict(list)
@@ -1082,11 +1168,14 @@ def main() -> None:
             "total_vcs",
             "verify_solved_vcs",
             "smt_verified_vcs",
+            # One pair of columns per lane of RECONSTRUCTION_LANES, in its order.
             "core_reconstructed",
             "alethe_reconstructed",
+            "cpc_reconstructed",
             "portfolio_reconstructed",
             "core_checked",
             "alethe_checked",
+            "cpc_checked",
             "portfolio_checked",
         ],
         reconstruction_rows(attempts, profiles),
@@ -1138,50 +1227,52 @@ def main() -> None:
         ["suite", "lane", "outcome", "replay", "events"],
         outcome_rows(profiles),
     )
-    scaling = alethe_scaling_rows(profiles)
-    write_tsv(
-        args.out_dir / "alethe-replay-scaling.tsv",
-        [
-            "suite",
-            "lane",
-            "repeat",
-            "vc_key",
-            "declaration",
-            "goal_hash",
-            "commands",
-            "assumes",
-            "steps",
-            "anchors",
-            "sexp_nodes",
-            "certificate_bytes",
-            "replay_nanos",
-            "replay_ms",
-            "nanos_per_command",
-            "nanos_per_step",
-        ],
-        scaling,
-    )
-    write_tsv(
-        args.out_dir / "alethe-replay-scaling-summary.tsv",
-        [
-            "suite",
-            "lane",
-            "vcs",
-            "samples",
-            "min_commands",
-            "max_commands",
-            "min_replay_ms",
-            "mean_replay_ms",
-            "max_replay_ms",
-            "commands_pearson_r",
-            "commands_r_squared",
-            "ms_per_100_commands",
-            "bytes_pearson_r",
-            "bytes_r_squared",
-            "ms_per_kib",
-        ],
-        alethe_scaling_summary_rows(scaling),
-    )
+    # `alethe-replay-scaling*.tsv` and `cpc-replay-scaling*.tsv`.
+    for name, (_, outcome) in REPLAY_FORMATS.items():
+        scaling = replay_scaling_rows(profiles, outcome)
+        write_tsv(
+            args.out_dir / f"{name}-replay-scaling.tsv",
+            [
+                "suite",
+                "lane",
+                "repeat",
+                "vc_key",
+                "declaration",
+                "goal_hash",
+                "commands",
+                "assumes",
+                "steps",
+                "anchors",
+                "sexp_nodes",
+                "certificate_bytes",
+                "replay_nanos",
+                "replay_ms",
+                "nanos_per_command",
+                "nanos_per_step",
+            ],
+            scaling,
+        )
+        write_tsv(
+            args.out_dir / f"{name}-replay-scaling-summary.tsv",
+            [
+                "suite",
+                "lane",
+                "vcs",
+                "samples",
+                "min_commands",
+                "max_commands",
+                "min_replay_ms",
+                "mean_replay_ms",
+                "max_replay_ms",
+                "commands_pearson_r",
+                "commands_r_squared",
+                "ms_per_100_commands",
+                "bytes_pearson_r",
+                "bytes_r_squared",
+                "ms_per_kib",
+            ],
+            replay_scaling_summary_rows(scaling),
+        )
     failures = failure_rows(attempts, profiles)
     write_tsv(args.out_dir / "failures.tsv", FAILURE_COLUMNS, failures)
     write_tsv(
@@ -1193,6 +1284,17 @@ def main() -> None:
         args.out_dir / "head-to-head-reasons.tsv",
         HEAD_TO_HEAD_REASON_COLUMNS,
         head_to_head_reason_rows(attempts, profiles),
+    )
+    plus_crush, plus_crush_vcs = leanhammer_plus_crush_rows(attempts, profiles)
+    write_tsv(
+        args.out_dir / "leanhammer-plus-crush.tsv",
+        LEANHAMMER_PLUS_CRUSH_COLUMNS,
+        plus_crush,
+    )
+    write_tsv(
+        args.out_dir / "leanhammer-plus-crush-vcs.tsv",
+        LEANHAMMER_PLUS_CRUSH_VC_COLUMNS,
+        plus_crush_vcs,
     )
     if args.require_uniform_headline:
         validate_uniform_headline(attempts)

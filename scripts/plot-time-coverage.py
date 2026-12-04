@@ -254,15 +254,15 @@ def reconstruction_series(
 
 
 def scaling_series(
-    result_dirs: list[Path],
+    result_dirs: list[Path], name: str
 ) -> dict[str, list[tuple[float, float]]]:
-    """Per-suite (parsed Alethe commands, replay ms) samples.
+    """Per-suite (parsed commands, replay ms) samples of one certificate format.
 
     Averaged per VC by the same helper the table uses, so the figure and the
-    Alethe Replay Scaling table describe the same samples.
+    Replay Scaling table of that format describe the same samples.
     """
-    rows = read_tsv(result_dirs, "alethe-replay-scaling.tsv")
-    grouped = style.averaged_scaling(rows)
+    rows = read_tsv(result_dirs, f"{name}-replay-scaling.tsv")
+    grouped = style.averaged_scaling(rows, style.REPLAY_FORMATS[name][1])
     return {
         suite: [(commands, replay_ms) for _, commands, _, replay_ms in values]
         for suite, values in grouped.items()
@@ -276,8 +276,11 @@ def draw_scaling_suite(
     suite: str,
     samples: list[tuple[float, float]],
     time_axis: str,
+    name: str,
 ) -> None:
     from matplotlib.ticker import LogFormatterSciNotation
+
+    display, lane = style.REPLAY_FORMATS[name]
 
     figure, axis = pyplot.subplots(figsize=SQUARE_SIZE)
     figure.patch.set_facecolor(style.PAPER)
@@ -294,7 +297,7 @@ def draw_scaling_suite(
         [x for x, _ in samples],
         [y for _, y in samples],
         s=34,
-        color=style.LANE_COLORS["crush-alethe"],
+        color=style.LANE_COLORS[lane],
         edgecolor=style.PAPER,
         linewidth=0.8,
         zorder=3,
@@ -303,10 +306,8 @@ def draw_scaling_suite(
         axis.set_yscale("log")
         # Mathtext powers of ten rather than 10^4 spelled out.
         axis.yaxis.set_major_formatter(LogFormatterSciNotation())
-    # Say what the count is: these are the VCs whose Alethe certificate was
-    # actually parsed and replayed, not the VCs the lane closed. The lane also
-    # closes goals by pre-reconstruction or a selected fact, which parse no
-    # certificate and so have no command count to plot.
+    # Say what the count is: these are the VCs whose certificate was actually
+    # parsed and replayed, not the VCs the lane closed.
     axis.set_title(
         f"{style.label_suite(suite)} — {len(samples)} replayed certificates",
         color=style.INK,
@@ -315,7 +316,7 @@ def draw_scaling_suite(
         pad=8,
     )
     axis.set_xlabel(
-        "Parsed Alethe commands", color=style.INK, fontsize=12, fontweight="bold"
+        f"Parsed {display} commands", color=style.INK, fontsize=12, fontweight="bold"
     )
     axis.set_ylabel(
         "Replay time (ms)", color=style.INK, fontsize=12, fontweight="bold"
@@ -675,7 +676,7 @@ def draw_failure_table(
 # included.
 PHASE_LANE = "crush-portfolio"
 
-# The profiler records eleven phases, which is more detail than a paper figure
+# The profiler records twenty phases, which is more detail than a paper figure
 # can carry: most slices land under a few percent and cannot be labelled. These
 # are the stages the paper names. Appendix "Query Preparation" scopes
 # pre-processing as fact collection and normalization, query-directed
@@ -691,11 +692,29 @@ PHASE_GROUPS = {
     # checked Lean proof, so it is preparation that can finish early rather than
     # recovery of a solver's answer.
     "pre-reconstruct": "pre-process",
+    # A first translation that only finds the constants left uninterpreted, so
+    # that their equations can be added to the facts.
+    "probe": "pre-process",
+    # A VC can be translated and solved more than once: first with nonlinear
+    # terms left uninterpreted, again with the quantified facts kept when their
+    # ground instances were not enough, and last with library equations added.
+    # Each attempt looks for the verdict.
     "translate": "translation",
+    "translate-nonlinear": "translation",
     "translate-fallback": "translation",
+    "translate-library": "translation",
     "solve": "solving",
+    "solve-nonlinear": "solving",
     "solve-fallback": "solving",
+    "solve-library": "solving",
+    # The certificate query and the Alethe query repeat a solved query to get a
+    # proof to replay. A lane that trusts the verdict never runs them, so their
+    # time belongs to reconstruction, not to finding the verdict.
+    "translate-certificate": "reconstruct",
+    "solve-certificate": "reconstruct",
+    "solve-alethe": "reconstruct",
     "replay": "reconstruct",
+    "replay-alethe": "reconstruct",
     "reconstruct": "reconstruct",
 }
 
@@ -1210,6 +1229,7 @@ def main() -> None:
         raise SystemExit(f"result directory does not exist: {missing[0]}")
     selected = set(args.only or OUTPUTS)
     EXCLUDED_SUITES.update(args.exclude_suite)
+    style.name_portfolio(args.result_dirs)
     pyplot = require_matplotlib()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1255,15 +1275,16 @@ def main() -> None:
             generated.extend([*paths, points])
 
     if "scaling" in selected:
-        samples = scaling_series(args.result_dirs)
-        for suite in sorted(samples, key=style.suite_sort_key):
-            if not samples[suite]:
-                continue
-            path = args.out_dir / f"alethe-replay-scaling-{suite}.{args.format}"
-            draw_scaling_suite(
-                pyplot, path, suite, samples[suite], args.time_axis
-            )
-            generated.append(path)
+        for name in style.REPLAY_FORMATS:
+            samples = scaling_series(args.result_dirs, name)
+            for suite in sorted(samples, key=style.suite_sort_key):
+                if not samples[suite]:
+                    continue
+                path = args.out_dir / f"{name}-replay-scaling-{suite}.{args.format}"
+                draw_scaling_suite(
+                    pyplot, path, suite, samples[suite], args.time_axis, name
+                )
+                generated.append(path)
 
     if "coverage-table" in selected:
         groups = coverage_table_rows(args.result_dirs)
@@ -1305,7 +1326,8 @@ def main() -> None:
             "no usable reports found; the main figure needs "
             "headline-summary.tsv, the reconstruction figure needs "
             "reconstruction-comparison.tsv, both alongside measurements.tsv, "
-            "and the scaling figure needs alethe-replay-scaling.tsv"
+            "and a scaling figure needs alethe-replay-scaling.tsv or "
+            "cpc-replay-scaling.tsv"
             + (
                 f" (omitting {', '.join(sorted(EXCLUDED_SUITES))})"
                 if EXCLUDED_SUITES

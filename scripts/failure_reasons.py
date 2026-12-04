@@ -113,8 +113,8 @@ SUCCESS_OUTCOMES = frozenset({
     "cpc-reconstructed", "core-reconstructed",
 })
 
-# Crush lanes whose only route is Alethe replay.
-ALETHE_ONLY_LANES = frozenset({"crush-alethe"})
+# Crush lanes whose only route is certificate replay.
+STRICT_REPLAY_LANES = frozenset({"crush-alethe", "crush-cpc"})
 
 
 def classify_message(message: str) -> Optional[str]:
@@ -156,9 +156,9 @@ def classify_profile(profile: Mapping[str, str], lane: str) -> Optional[str]:
                 return reason("reconstruction", "no proof certificate")
             return reason("reconstruction", "replay gap")
         no_certificate = replay in {"certificate-error", "no-certificate"}
-        if lane in ALETHE_ONLY_LANES:
+        if lane in STRICT_REPLAY_LANES:
             return reason("reconstruction", "no proof certificate" if no_certificate else "replay gap")
-        # Portfolio: Alethe was declined or failed, then core-guided search failed.
+        # Portfolio: replay was declined or failed, then core-guided search failed.
         if no_certificate:
             return reason("reconstruction", "no certificate and core-guided search failed")
         if replay in {"term-gap", "rule-gap", "replay-exception"}:

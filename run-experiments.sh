@@ -28,9 +28,13 @@ Output layout, which is what the renderer reads:
   <dir>/figures/     every figure and table
 
 Lanes, per suite: Auto, Duper, `grind`, lean-smt, LeanHammer, and Crush
-trusted, strict Alethe and portfolio. Together these cover the coverage comparison, the
+trusted, strict CPC (certificate replay alone) and portfolio (Crush's default
+mode: CPC replay, then core-guided reconstruction). Together these cover the
+coverage comparison, the
 outcome breakdown, the reconstruction study, the cross-tool comparison against
-lean-smt, the phase breakdown and the replay-scaling scatter.
+lean-smt, the phase breakdown, the replay-scaling scatter, and the count of the
+VCs Crush adds to LeanHammer. The figures step also writes the replay
+implementation-effort tables, which are counted from the source.
 
 Options:
   --out <dir>          where to write (default: BenchmarkResults/experiments-<stamp>)
@@ -67,8 +71,9 @@ Environment:
                    none (default; the VC as Loom generates it) or loom (Loom's
                    abstraction simplification first). Every backend also gets
                    the corpus's @[solverHint] lemmas.
-  CRUSH_MODES      Crush lanes (default "verify alethe portfolio"; add "core"
-                   to fill the Core column, which doubles the Crush work)
+  CRUSH_MODES      Crush lanes (default "verify cpc portfolio"; add "alethe"
+                   for the strict Alethe lane, or "core" to fill the Core
+                   column, which doubles the Crush work)
   Z3_BIN, CVC5_BIN pin solver binaries when PATH would pick the wrong one
   CURATED_TREES    where the curated suite's per-branch builds live
   SMT_TREE_ROOT    where the corpus baselines worktrees live
@@ -76,7 +81,8 @@ Environment:
                    scaffold, including lean-smt; no legacy harness fallback.
                    Its fixed settings are one repeat, 5s solver timeout,
                    1,000,000 heartbeats/recursion depth, and Crush trusted,
-                   Alethe and portfolio modes. Every lane uses Lean 4.32.2.
+                   strict CPC and portfolio modes, with strict Alethe if
+                   CRUSH_MODES names it. Every lane uses Lean 4.32.2.
 
 Use stable tree paths with --keep_trees to reuse builds across runs. Within a
 run, all modes sharing a build finish before it is released. Builds from
@@ -130,8 +136,9 @@ REPEATS="${REPEATS:-1}"
 SOLVER="${SOLVER:-cvc5}"
 TIMEOUT="${TIMEOUT:-5}"
 # `core` is omitted by default: it is a second full Crush pass whose column the
-# published tables report as unmeasured.
-CRUSH_MODES="${CRUSH_MODES:-verify alethe portfolio}"
+# published tables report as unmeasured. So is `alethe`, the strict lane of the
+# certificate format that CPC replaced.
+CRUSH_MODES="${CRUSH_MODES:-verify cpc portfolio}"
 MAX_HEARTBEATS="${MAX_HEARTBEATS:-1000000}"
 MAX_RECURSION_DEPTH="${MAX_RECURSION_DEPTH:-1000000}"
 DUPER_TIMEOUT="${DUPER_TIMEOUT:-5}"
@@ -161,12 +168,35 @@ refresh_reports() {
   python3 "$ROOT/scripts/explain-wins.py" "$root" > "$root/why-crush.md"
 }
 
+# The replay implementation-effort tables, for Alethe and for CPC. They are
+# counted from this checkout's source, not measured, so a source the count
+# rejects is reported and does not fail the run.
+write_effort_tables() {
+  local out="$1/figures/implementation-effort" format extension
+  mkdir -p "$1/figures"
+  for format in markdown latex json; do
+    case "$format" in
+      markdown) extension=md ;;
+      latex) extension=tex ;;
+      *) extension=json ;;
+    esac
+    if python3 "$ROOT/scripts/count_replay_effort.py" --format "$format" \
+        > "$out.$extension"; then
+      printf 'Implementation effort: %s\n' "$out.$extension"
+    else
+      rm -f "$out.$extension"
+      printf 'warning: %s not written; see the message above\n' "$out.$extension" >&2
+    fi
+  done
+}
+
 draw_figures() {
   local root="$1"
   refresh_reports "$root"
   printf '\n=== figures ===\n'
   MEASUREMENTS_ROOT="$root" \
     bash "$ROOT/scripts/render-paper-artifacts.sh" "$root/figures"
+  write_effort_tables "$root"
 }
 
 pack_archive() {
@@ -229,8 +259,10 @@ if run_suite plean; then
      "${GRIND_SPLITS:-20}" == 20 && "${SMT_TIMEOUT:-5}" == 5 &&
      "${SMT_MONO:-true}" == true && "${CRUSH_INST_FUEL:-0}" == 0 ]] ||
     die "shared PLean requires the fixed benchmark settings listed in --help"
-  [[ "$(printf '%s\n' $CRUSH_MODES | LC_ALL=C sort | tr '\n' ' ')" == "alethe portfolio verify " ]] ||
-    die "shared PLean requires CRUSH_MODES='verify alethe portfolio'"
+  plean_modes="$(printf '%s\n' $CRUSH_MODES | LC_ALL=C sort | tr '\n' ' ')"
+  [[ "$plean_modes" == "cpc portfolio verify " ||
+     "$plean_modes" == "alethe cpc portfolio verify " ]] ||
+    die "shared PLean requires CRUSH_MODES='verify cpc portfolio', optionally with alethe"
   if [[ "$resume" == true && -d "$dataset/plean" ]]; then
     [[ -f "$dataset/plean/scaffold-audit.json" && -f "$dataset/plean/config.json" ]] ||
       die "cannot resume legacy PLean results; use a fresh dataset for the shared harness"
@@ -360,6 +392,12 @@ PY
   python3 "$ROOT/scripts/benchmark-plean-shared.py" \
     --config "$plean_config" --out "$dataset/plean" --prepare-only \
     ${plean_prepare_args[@]+"${plean_prepare_args[@]}"}
+  # The optional strict Alethe lane first: the run of every other lane below
+  # is the one that may release the builds.
+  if [[ " $CRUSH_MODES " == *" alethe "* ]]; then
+    python3 "$ROOT/scripts/benchmark-plean-shared.py" \
+      --config "$plean_config" --out "$dataset/plean" --resume --lanes crush-alethe
+  fi
   python3 "$ROOT/scripts/benchmark-plean-shared.py" \
     --config "$plean_config" --out "$dataset/plean" --resume \
     ${plean_cleanup_args[@]+"${plean_cleanup_args[@]}"}
