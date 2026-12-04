@@ -1477,6 +1477,8 @@ private def CongruencePremises.under (premises : CongruencePremises) (var : Expr
 as the `stop := as.size` of `Array.filter` mentions `as`. Congruence of applications cannot
 replace such an argument. -/
 private def differsAtDependentArgument (fn : Expr) (left right : Array Expr) : MetaM Bool := do
+  -- The caller's `(← …)` runs before its size check does.
+  if left.size != right.size then return false
   let mut type ← inferType fn
   for i in [:left.size] do
     let .forallE _ _ body _ ← whnf type | return false
