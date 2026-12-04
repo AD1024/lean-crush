@@ -26,6 +26,7 @@ Normalize decoded Nat-as-Int guards, including under quantifiers and
 uninterpreted applications, without unfolding source functions.
 -/
 
+-- table4:begin alethe+cpc assumptions lemma assumption-normalization
 private theorem intForallNonneg (p : Int → Prop) :
     (∀ i : Int, i ≥ 0 → p i) ↔ ∀ n : Nat, p n := by
   constructor
@@ -92,7 +93,9 @@ private partial def viewsAsArrays (goal : MVarId) : MetaM MVarId := goal.withCon
 
 elab "crush_views_as_arrays" : tactic => do
   replaceMainGoal [← viewsAsArrays (← getMainGoal)]
+-- table4:end assumption-normalization
 
+-- table4:begin alethe+cpc assumptions handler assume
 -- Axioms the array encoding asserts about its own functions.
 register_replay_rule Alethe | CPC <<
   (assume ..) => by
@@ -134,9 +137,11 @@ register_replay_rule Alethe | CPC low <<
        ← Int.natCast_add]
     <;> first | assumption | grind (ematch := 0) only | grind only
 >>
+-- table4:end assume
 
 /-! ## Logical and theory rules -/
 
+-- table4:begin alethe+cpc strings lemma string-lemmas
 private theorem stringEqAppendSelfIff (pre rest : String) :
     rest = pre ++ rest ↔ "" = pre := by
   rw [eq_comm (a := rest), String.append_eq_right_iff, eq_comm (a := pre)]
@@ -234,7 +239,9 @@ private theorem stringAppendIsEmptyEqIff (left right : String) :
       ((left ++ right = "") ↔ (left = "" ∧ right = "")) := by
   rw [Bool.eq_iff_iff]
   simp only [String.isEmpty_iff, Bool.and_eq_true]
+-- table4:end string-lemmas
 
+-- table4:begin alethe+cpc bitvectors lemma bitvector-comparison-lemmas
 private theorem bitVecUltEqTrueIffLt {width : Nat} (left right : BitVec width) :
     left.ult right = true ↔ left < right :=
   BitVec.ult_iff_lt
@@ -254,7 +261,9 @@ private theorem existsLtSucc {predicate : Nat → Prop} (bound : Nat) :
   · rintro (holds | ⟨index, less, holds⟩)
     · exact ⟨bound, by omega, holds⟩
     · exact ⟨index, by omega, holds⟩
+-- table4:end bitvector-comparison-lemmas
 
+-- table4:begin alethe+cpc quantifiers lemma forall-counterexample
 private theorem forallIffAtCounterexample {α : Sort u} [Nonempty α] (predicate : α → Prop) :
     (∀ x, predicate x) ↔
       predicate (Classical.epsilon fun x => ¬predicate x) := by
@@ -264,7 +273,9 @@ private theorem forallIffAtCounterexample {α : Sort u} [Nonempty α] (predicate
   · intro h x
     exact Classical.byContradiction fun hx =>
       (Classical.epsilon_spec (p := fun x => ¬predicate x) ⟨x, hx⟩) h
+-- table4:end forall-counterexample
 
+-- table4:begin alethe quantifiers lemma exists-witness-and-instantiation
 private theorem existsIffAtWitness {α : Sort u} [Nonempty α] (predicate : α → Prop) :
     (∃ x, predicate x) ↔
       predicate (Classical.epsilon predicate) := by
@@ -279,7 +290,9 @@ private theorem forallInstClause {α : Sort u} (predicate : α → Prop) (witnes
   by_cases h : ∀ x, predicate x
   · exact Or.inr (h witness)
   · exact Or.inl h
+-- table4:end exists-witness-and-instantiation
 
+-- table4:begin alethe+cpc logic lemma boolean-and-equality-lemmas
 private theorem iffTrueIff (predicate : Prop) : ((predicate ↔ True) ↔ predicate) := by
   simp
 
@@ -293,7 +306,9 @@ private theorem equalityReflexiveIffTrue {α : Sort u} (value : α) :
 private theorem equalitySymmetricIff {α : Sort u} (left right : α) :
     (left = right ↔ right = left) :=
   eq_comm
+-- table4:end boolean-and-equality-lemmas
 
+-- table4:begin alethe+cpc bitvectors lemma bitvector-rewrite-lemmas
 private def bitVecUnsignedLtBits : (width : Nat) → BitVec width → BitVec width → Prop
   | 0, _, _ => False
   | width + 1, left, right =>
@@ -414,11 +429,15 @@ private theorem bitVecSmodEliminate {width : Nat}
   cases hl : left.msb <;> cases hr : right.msb <;>
     simp_all [BitVec.smod_eq, bitVecExtractSignEqFalse, bitVecExtractSignEqTrue,
       BitVec.sub_eq_add_neg, BitVec.add_comm]
+-- table4:end bitvector-rewrite-lemmas
 
+-- table4:begin alethe bitvectors lemma bv-decide-option
 private def bvDecideHint? : CoreM (Option (TSyntax `tactic)) := do
   unless crush.reconstruct.trustBvDecide.get (← getOptions) do return none
   return some (← `(tactic| bv_decide))
+-- table4:end bv-decide-option
 
+-- table4:begin alethe+cpc strings handler string-rewrites
 register_replay_rule Alethe | CPC low <<
   (rare_rewrite "str-prefixof-elim" ..) |
   ("str-prefixof-elim" ..) =>
@@ -492,7 +511,9 @@ register_replay_rule Alethe | CPC low <<
   ("str-concat-unify-base" ..) =>
     by simp only [stringEqAppendSelfIff, stringEqSelfAppendIff]
 >>
+-- table4:end string-rewrites
 
+-- table4:begin alethe+cpc logic handler boolean-and-equality-rewrites
 register_replay_rule Alethe | CPC low <<
   (rare_rewrite "bool-eq-true" ..) |
   ("bool-eq-true" ..) => by exact iffTrueIff _
@@ -512,7 +533,9 @@ register_replay_rule Alethe | CPC low <<
   (rare_rewrite "eq-symm" ..) |
   ("eq-symm" ..) => by exact equalitySymmetricIff _ _
 >>
+-- table4:end boolean-and-equality-rewrites
 
+-- table4:begin alethe+cpc bitvectors handler bitvector-rewrites
 register_replay_rule Alethe | CPC low <<
   (rare_rewrite "bv-ule-max" ..) |
   ("bv-ule-max" ..) =>
@@ -558,7 +581,9 @@ register_replay_rule Alethe | CPC low <<
   ("bv-sgt-self" ..) =>
     by simp [BitVec.ult_eq_decide, BitVec.slt_eq_decide]
 >>
+-- table4:end bitvector-rewrites
 
+-- table4:begin alethe+cpc logic handler reflexivity-evaluation-congruence
 register_replay_rule Alethe | CPC low <<
   (refl ..) => by rfl
 >>
@@ -578,16 +603,22 @@ register_replay_rule Alethe | CPC low <<
       | (congr 1 <;> assumption)
       | simp_all only
 >>
+-- table4:end reflexivity-evaluation-congruence
 
+-- table4:begin alethe quantifiers handler forall-inst
 register_replay_rule Alethe low <<
   (forall_inst ..) => by exact forallInstClause _ _
 >>
+-- table4:end forall-inst
 
+-- table4:begin alethe+cpc logic handler and-neg
 register_replay_rule Alethe | CPC low <<
   (and_neg ..) =>
     by simp_all [Bool.xor_comm, Bool.xor_left_comm]
 >>
+-- table4:end and-neg
 
+-- table4:begin alethe+cpc bitvectors handler bitvector-normalization
 register_replay_rule Alethe | CPC low <<
   (aci_simp ..) | (aci_norm ..) => by exact bitVecAndOfNatPowSubOne _
 >>
@@ -599,7 +630,9 @@ register_replay_rule Alethe | CPC low <<
       ← BitVec.extractLsb'_xor, BitVec.extractLsb'_append_extractLsb',
       BitVec.and_comm, BitVec.or_comm, BitVec.xor_comm]
 >>
+-- table4:end bitvector-normalization
 
+-- table4:begin alethe+cpc logic handler resolution-and-clauses
 register_replay_rule Alethe | CPC low <<
   (resolution ..) =>
     by first | grind | simp_all [stringIsEmptyEqDecide]
@@ -615,7 +648,9 @@ register_replay_rule Alethe | CPC low <<
   (implies_neg1 ..) | (implies_neg2 ..) =>
     by grind
 >>
+-- table4:end resolution-and-clauses
 
+-- table4:begin alethe+cpc bitvectors lemma bitblast-step-tactics
 private partial def concreteNatValue? (value : Expr) : MetaM (Option Nat) := do
   if let some value ← getNatValue? value then return some value
   let value ← whnf value
@@ -750,7 +785,9 @@ private def runBitVecReplay (kind : BitVecReplayKind) : TacticM Unit := do
   let some tactic ← kind.hint? target
     | throwError "bit-vector replay target has an unsupported shape"
   evalTactic tactic
+-- table4:end bitblast-step-tactics
 
+-- table4:begin alethe+cpc bitvectors handler bitblast-steps
 register_replay_rule Alethe | CPC low <<
   (bv_bitblast_step_bvneg ..) | (bv_bitblast_step ..)
     if BitVecReplayKind.negation =>
@@ -774,7 +811,9 @@ register_replay_rule Alethe | CPC low <<
     if BitVecReplayKind.signedLt =>
     by run_tac runBitVecReplay BitVecReplayKind.signedLt
 >>
+-- table4:end bitblast-steps
 
+-- table4:begin alethe bitvectors handler trusted-bv-decide
 @[crush_replay_rule low]
 private def replayTrustedBitVecRule : ReplayRuleHandler := fun ctx => do
   let rareBitVec :=
@@ -789,10 +828,13 @@ private def replayTrustedBitVecRule : ReplayRuleHandler := fun ctx => do
   unless applicable do return none
   let some tactic ← bvDecideHint? | return none
   ctx.runTacticWithScopeFallback tactic
+-- table4:end trusted-bv-decide
 
+-- table4:begin cpc quantifiers handler skolemize-by-rewriting
 register_replay_rule CPC low <<
   (skolemize ..) => by simp_all only [forallIffAtCounterexample]
 >>
+-- table4:end skolemize-by-rewriting
 
 /-! ## Assumption and anchor fallbacks -/
 

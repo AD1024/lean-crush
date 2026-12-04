@@ -16,6 +16,7 @@ namespace Crush.Alethe.BitBlastRules
 
 open Crush.Alethe.BitBlast
 
+-- table4:begin alethe+cpc bitvectors lemma bitblast-reification
 /-- A bit's `Bool` value, with `e = value` (or `e ↔ value = true` for a `Prop`). -/
 structure Reified where
   value : Expr
@@ -412,7 +413,9 @@ def replayBitBlastBits (ctx : ReplayRuleContext) : TacticM (Option Expr) := do
     trace[crush.replay] "bit-blast step {ctx.stepId}: the bits do not match"
     return none
   return some proof
+-- table4:end bitblast-reification
 
+-- table4:begin alethe bitvectors handler bitblast-steps
 @[crush_replay_rule "bv_bitblast_step_bvequal"]
 def replayBitBlastEq : ReplayRuleHandler := replayBitBlastEqual
 
@@ -427,7 +430,9 @@ def replayBitBlastAdd : ReplayRuleHandler := fun ctx => replayBitBlast ctx false
 
 @[crush_replay_rule "bv_bitblast_step_bvmult"]
 def replayBitBlastMul : ReplayRuleHandler := fun ctx => replayBitBlast ctx true
+-- table4:end bitblast-steps
 
+-- table4:begin cpc bitvectors handler bitblast-dispatch
 /-- CPC names every bit-blasting step `bv_bitblast_step`; dispatch on the blasted term. -/
 @[crush_replay_rule CPC "bv_bitblast_step"]
 def replayCpcBitBlast : ReplayRuleHandler := fun ctx => do
@@ -446,5 +451,6 @@ def replayCpcBitBlast : ReplayRuleHandler := fun ctx => do
       lhs.isAppOfArity ``HAppend.hAppend 6 || lhs.isAppOf ``BitVec.append then
     replayBitBlastBits ctx
   else return none
+-- table4:end bitblast-dispatch
 
 end Crush.Alethe.BitBlastRules

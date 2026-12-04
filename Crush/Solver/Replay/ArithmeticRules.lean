@@ -16,9 +16,12 @@ namespace Crush.Replay
 
 open Crush SMT
 
+-- table4:begin alethe+cpc arithmetic lemma rational-target
 private def rationalTarget : ReplayConditionHandler := fun ctx =>
   return (ctx.target.find? (·.isConstOf ``Rat)).isSome
+-- table4:end rational-target
 
+-- table4:begin alethe+cpc arithmetic handler rational-rules
 register_replay_rule Alethe | CPC low <<
   (evaluate ..) if rationalTarget => by decide +kernel
 >>
@@ -38,7 +41,9 @@ register_replay_rule Alethe | CPC low <<
     have rounded : bound.ceil = limit := by decide +kernel
     simpa only [rounded] using (Rat.ceil_le_iff (x := bound) (y := value)).symm
 >>
+-- table4:end rational-rules
 
+-- table4:begin alethe arithmetic lemma linear-certificate-checker
 private structure RationalCoefficient where
   numerator : Int
   denominator : Nat
@@ -210,7 +215,9 @@ private def checkLinearWitness (coefficients : Array Int) (goal : MVarId) :
     let some proof := proof? | return false
     falseGoal.assign (← instantiateMVars proof)
     return true
+-- table4:end linear-certificate-checker
 
+-- table4:begin alethe+cpc arithmetic lemma polynomial-normalization
 private def linearEqualityProof? (left right : Expr) : MetaM (Option Expr) :=
   OmegaM.run (do
     let (leftCombo, leftProof, _) ← asLinearCombo left
@@ -317,12 +324,16 @@ private def proveLinearRelationIff (goal : MVarId) : TacticM Bool := goal.withCo
         catch _ =>
           pure ()
   return false
+-- table4:end polynomial-normalization
 
+-- table4:begin alethe arithmetic handler linear-certificate
 @[crush_replay_rule "la_generic" high]
 def replayLinearArithmetic : ReplayRuleHandler := fun ctx => do
   let some coefficients := integerMultipliers ctx.args | return none
   ctx.runMetaWithScopeFallback (checkLinearWitness coefficients)
+-- table4:end linear-certificate
 
+-- table4:begin alethe+cpc arithmetic handler polynomial-normalization-rules
 @[crush_replay_rule Alethe "poly_simp" high,
   crush_replay_rule CPC "arith_poly_norm" high]
 def replayPolynomialEquality : ReplayRuleHandler := fun ctx =>
@@ -332,9 +343,11 @@ def replayPolynomialEquality : ReplayRuleHandler := fun ctx =>
   crush_replay_rule CPC "arith_poly_norm_rel" high]
 def replayPolynomialRelation : ReplayRuleHandler := fun ctx =>
   ctx.runMeta proveLinearRelationIff
+-- table4:end polynomial-normalization-rules
 
 /-! ## Integer rewrites and multiplication -/
 
+-- table4:begin alethe+cpc arithmetic lemma integer-lemmas
 private theorem intAbsEq (left right : Int) :
     intAbs left = intAbs right ↔ left = right ∨ left = -right := by
   unfold intAbs
@@ -392,7 +405,9 @@ private theorem intMulPositiveEq (coefficient left right : Int) :
     coefficient > 0 ∧ left = right →
       coefficient * left = coefficient * right := fun hypothesis =>
   congrArg (coefficient * ·) hypothesis.2
+-- table4:end integer-lemmas
 
+-- table4:begin alethe+cpc arithmetic handler integer-rewrites
 register_replay_rule Alethe | CPC low <<
   (rare_rewrite "arith-leq-norm" ..) |
   ("arith-leq-norm" ..) => by exact intLeNorm _ _
@@ -423,7 +438,9 @@ register_replay_rule Alethe | CPC low <<
   ("arith-abs-int-gt" (term left : Int) (term right : Int)) => by
     exact intAbsGt left right
 >>
+-- table4:end integer-rewrites
 
+-- table4:begin alethe+cpc arithmetic lemma product-sign-tactics
 /-- The sign of a product from the signs of its factors, found among the hypotheses. -/
 syntax "crush_product_sign" : tactic
 
@@ -456,7 +473,9 @@ private partial def splitDisequalities (goal : MVarId) : MetaM (List MVarId) :=
 elab "crush_split_signs" : tactic => do
   let goal ← (← getMainGoal).casesAnd
   replaceMainGoal (← splitDisequalities goal)
+-- table4:end product-sign-tactics
 
+-- table4:begin alethe+cpc arithmetic handler product-sign
 -- Split the sign conditions (`x ≠ 0` into `x < 0` or `x > 0`), then read the product's sign.
 register_replay_rule Alethe | CPC low <<
   (la_mult_sign ..) | (arith_mult_sign ..) => by
@@ -464,7 +483,9 @@ register_replay_rule Alethe | CPC low <<
       | exact intSquarePositive _ (by assumption)
       | (crush_split_signs <;> crush_product_sign)
 >>
+-- table4:end product-sign
 
+-- table4:begin alethe+cpc arithmetic lemma absolute-value-products
 private theorem intAbsNonneg (value : Int) : 0 ≤ intAbs value := by
   unfold intAbs
   split <;> omega
@@ -530,7 +551,9 @@ elab "crush_abs_product" : tactic => do
   unless ← absProduct (← getMainGoal) do
     throwError "the factors are not compared among the hypotheses"
   replaceMainGoal []
+-- table4:end absolute-value-products
 
+-- table4:begin alethe+cpc arithmetic handler absolute-value-comparison
 register_replay_rule Alethe | CPC low <<
   (la_mult_abs_comparison ..) | (arith_mult_abs_comparison ..) => by
     first
@@ -539,11 +562,15 @@ register_replay_rule Alethe | CPC low <<
     | exact intAbsSquareLt _ _ (by assumption)
     | grind [intAbs]
 >>
+-- table4:end absolute-value-comparison
 
+-- table4:begin alethe+cpc arithmetic lemma absolute-value-premise
 private def hasIntAbsPremise : ReplayConditionHandler := fun ctx =>
   return ctx.premises.any fun premise =>
     (premise.clause.find? (·.isConstOf ``intAbs)).isSome
+-- table4:end absolute-value-premise
 
+-- table4:begin alethe+cpc arithmetic handler absolute-value-anchor
 -- Alethe closes these anchors with expanded sign tests, while their final
 -- arithmetic step still states the comparison using absolute values.
 register_replay_rule Alethe | CPC low <<
@@ -551,7 +578,9 @@ register_replay_rule Alethe | CPC low <<
     simp only [← intAbsGt] at *
     grind (ematch := 0) only
 >>
+-- table4:end absolute-value-anchor
 
+-- table4:begin alethe+cpc arithmetic lemma signed-factor-lemmas
 private theorem intMulNegativeEq (c l r : Int) : c < 0 ∧ l = r → c * l = c * r :=
   fun h => congrArg (c * ·) h.2
 
@@ -572,7 +601,9 @@ private theorem intMulPositiveGt (c l r : Int) : c > 0 ∧ l > r → c * l > c *
 
 private theorem intMulPositiveGe (c l r : Int) : c > 0 ∧ l ≥ r → c * l ≥ c * r :=
   fun h => Int.mul_le_mul_of_nonneg_left h.2 (Int.le_of_lt h.1)
+-- table4:end signed-factor-lemmas
 
+-- table4:begin alethe+cpc arithmetic handler signed-factor-rules
 -- One lemma per relation: the conclusion flips for a negative factor.
 register_replay_rule Alethe | CPC low <<
   (la_mult_neg ..) | (arith_mult_neg ..) =>
@@ -593,5 +624,6 @@ register_replay_rule Alethe | CPC low <<
       | exact intMulPositiveLt _ _ _ (by assumption)
       | exact intMulPositiveGt _ _ _ (by assumption)
 >>
+-- table4:end signed-factor-rules
 
 end Crush.Replay

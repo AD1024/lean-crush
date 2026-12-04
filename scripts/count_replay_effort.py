@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproduce Table 4 from explicit Lean source fences (standard library only).
 
+One table per certificate format, Alethe and CPC, and one for what both count.
 Count nonblank, noncomment physical lines, including signatures and attributes.
 One registration command or attributed declaration is one handler, even when it
 matches several rules. The historical 'Lemma LoC' column includes helper code.
@@ -22,10 +23,21 @@ CATEGORIES = {
     "arithmetic": "Arithmetic",
     "bitvectors": "Bitvectors",
     "strings": "Strings",
+    "arrays": "Arrays",
+    "datatypes": "Datatypes",
 }
-REGISTRATION = re.compile(r"^\s*(?:register_crush_replay\s+rule\b|@\[crush_replay_rule\b)")
-BEGIN = re.compile(r"-- table4:begin (\S+) (handler|lemma) (\S+)\s*$")
-END = re.compile(r"-- table4:end (\S+)\s*$")
+PROTOCOLS = {"alethe": "Alethe", "cpc": "CPC"}
+# A table and the regions it counts: one per format, and the regions both count.
+VIEWS = {
+    "alethe": ("Alethe", lambda protocols: "alethe" in protocols),
+    "cpc": ("CPC", lambda protocols: "cpc" in protocols),
+    "shared": ("Counted for both", lambda protocols: len(protocols) == len(PROTOCOLS)),
+}
+REGISTRATION = re.compile(
+    r"^\s*(?:register_replay_rule\b|register_crush_replay\s+rule\b|@\[crush_replay_rule\b)")
+FENCE = re.compile(r"-- table4:(begin|end)((?: \S+)+)\s*$")
+FORMAT = re.compile(r"\b(Alethe|CPC)\b")
+ATTRIBUTE = re.compile(r"\bcrush_replay_rule\b(?:\s+(Alethe|CPC)\b)?")
 CHAR = re.compile(r"'(?:[^'\\\n]|\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.))'")
 
 
@@ -95,16 +107,55 @@ def lex(source):
     return "".join(code), "".join(tokens), comments
 
 
+def registered_protocols(token_lines, index):
+    """The certificate formats named by the registration that starts at this line."""
+    first = token_lines[index].lstrip()
+    if first.startswith("register_crush_replay"):
+        return {"alethe"}
+    if first.startswith("register_replay_rule"):
+        # The formats come before the pattern block.
+        text = ""
+        for line in token_lines[index:]:
+            head, opened, _ = line.partition("<<")
+            text += " " + head
+            if opened:
+                break
+        return {name.lower() for name in FORMAT.findall(text)}
+    # An attribute list, possibly over several lines. No format means Alethe.
+    text, depth = "", 0
+    for line in token_lines[index:]:
+        text += " " + line
+        depth += line.count("[") - line.count("]")
+        if depth <= 0:
+            break
+    return {(name or "Alethe").lower() for name in ATTRIBUTE.findall(text)}
+
+
 @dataclass
 class Region:
     file: str
     name: str
+    protocols: list
     category: str
     kind: str
     start: int
     end: int
     loc: int
     handlers: int
+
+
+def parse_begin(fields, filename, number):
+    """`[protocols] category kind name`; a fence without protocols is Alethe's."""
+    if len(fields) == 3:
+        fields = ["alethe", *fields]
+    if len(fields) != 4:
+        raise ValueError(f"{filename}:{number}: malformed fence")
+    protocols, category, kind, name = fields
+    protocols = protocols.split("+")
+    if (set(protocols) - set(PROTOCOLS) or len(set(protocols)) != len(protocols)
+            or category not in CATEGORIES or kind not in ("handler", "lemma")):
+        raise ValueError(f"{filename}:{number}: unknown protocol, category, or kind")
+    return sorted(protocols), category, kind, name
 
 
 def inventory(source, filename):
@@ -116,27 +167,34 @@ def inventory(source, filename):
         if comment.startswith("-- table4:"):
             if line.strip():
                 raise ValueError(f"{filename}:{number}: fence must occupy its own line")
-            begin, end = BEGIN.fullmatch(comment), END.fullmatch(comment)
-            if begin:
-                category, kind, name = begin.groups()
-                if current or name in names or category not in CATEGORIES:
-                    raise ValueError(f"{filename}:{number}: nested, duplicate, or unknown fence")
+            fence = FENCE.fullmatch(comment)
+            if not fence:
+                raise ValueError(f"{filename}:{number}: malformed fence")
+            fields = fence[2].split()
+            if fence[1] == "begin":
+                protocols, category, kind, name = parse_begin(fields, filename, number)
+                if current or name in names:
+                    raise ValueError(f"{filename}:{number}: nested or duplicate fence")
                 names.add(name)
-                current = Region(filename, name, category, kind, number + 1, 0, 0, 0)
-            elif end:
-                if not current or current.name != end[1]:
+                current = Region(filename, name, protocols, category, kind, number + 1, 0, 0, 0)
+            else:
+                if not current or fields != [current.name]:
                     raise ValueError(f"{filename}:{number}: mismatched end fence")
                 current.end = number - 1
                 if not current.loc or (current.kind == "handler" and not current.handlers):
                     raise ValueError(f"{filename}:{number}: empty code/handler region")
                 regions.append(current)
                 current = None
-            else:
-                raise ValueError(f"{filename}:{number}: malformed fence")
             continue
         registered = bool(REGISTRATION.match(token_line))
         if registered and (current is None or current.kind != "handler"):
             raise ValueError(f"{filename}:{number}: replay registration outside handler fence")
+        if registered:
+            found = sorted(registered_protocols(token_lines, number - 1))
+            if found != current.protocols:
+                raise ValueError(
+                    f"{filename}:{number}: registration for {'+'.join(found)} "
+                    f"in a fence labeled {'+'.join(current.protocols)}")
         if current:
             current.loc += bool(line.strip())
             current.handlers += registered
@@ -156,23 +214,38 @@ def collect(root):
     return regions
 
 
-def totals(regions):
-    rows = {category: [0, 0, 0] for category in CATEGORIES}
+def totals(regions, view):
+    """Handlers, handler LoC and lemma LoC per category with a region in this view."""
+    selected = VIEWS[view][1]
+    rows = {}
     for region in regions:
-        row = rows[region.category]
+        if not selected(region.protocols):
+            continue
+        row = rows.setdefault(region.category, [0, 0, 0])
         row[0] += region.handlers
         row[1 if region.kind == "handler" else 2] += region.loc
-    return rows
+    return {category: rows[category] for category in CATEGORIES if category in rows}
 
 
-def render(rows, fmt):
+CAPTIONS = {
+    "alethe": ("Implementation size of built-in Alethe replay extensions.",
+               "tab:eval-replay-effort"),
+    "cpc": ("Implementation size of built-in CPC replay extensions.",
+            "tab:eval-replay-effort-cpc"),
+    "shared": ("Implementation size of the replay extensions that the Alethe and "
+               "CPC tables both count.", "tab:eval-replay-effort-shared"),
+}
+
+
+def render(rows, view, fmt):
     records = [(CATEGORIES[key], *values, values[1] + values[2]) for key, values in rows.items()]
     records.append(("Total", *(sum(row[i] for row in records) for i in range(1, 5))))
     headings = ("Category", "Handlers", "Handler LoC", "Lemma LoC", "Total")
     if fmt == "latex":
+        caption, label = CAPTIONS[view]
         lines = [r"\begin{table}[t!]", r"\centering",
-                 r"\caption{Implementation size of built-in Alethe replay extensions.}",
-                 r"\label{tab:eval-replay-effort}", r"\small",
+                 r"\caption{" + caption + "}",
+                 r"\label{" + label + "}", r"\small",
                  r"\setlength{\tabcolsep}{5pt}", r"\renewcommand{\arraystretch}{1.1}",
                  r"\begin{tabular}{@{}lrrrr@{}}", r"\hline",
                  " & ".join(r"\textbf{" + h + "}" for h in headings) + r" \\", r"\hline"]
@@ -183,7 +256,8 @@ def render(rows, fmt):
                 cells = [r"\textbf{" + cell + "}" for cell in cells]
             lines.append(" & ".join(cells) + r" \\")
         return "\n".join(lines + [r"\hline", r"\end{tabular}", r"\end{table}"])
-    lines = ["| " + " | ".join(headings) + " |", "|---|---:|---:|---:|---:|"]
+    lines = [f"### {VIEWS[view][0]}", "",
+             "| " + " | ".join(headings) + " |", "|---|---:|---:|---:|---:|"]
     lines.extend("| " + " | ".join(map(str, row)) + " |" for row in records)
     return "\n".join(lines)
 
@@ -192,19 +266,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--format", choices=("markdown", "latex", "json"), default="markdown")
+    parser.add_argument("--protocol", choices=("all", *VIEWS), default="all",
+                        help="one table; default: every table with a fenced region")
     args = parser.parse_args()
     try:
         regions = collect(args.source)
     except ValueError as error:
         parser.error(str(error))
-    rows = totals(regions)
+    views = {view: totals(regions, view) for view in VIEWS}
+    if args.protocol != "all":
+        if not views[args.protocol]:
+            parser.error(f"no fenced region for {args.protocol}")
+        views = {args.protocol: views[args.protocol]}
+    views = {view: rows for view, rows in views.items() if rows}
     if args.format == "json":
         revision = subprocess.run(["git", "-C", str(args.source), "rev-parse", "HEAD"],
                                   capture_output=True, text=True, check=True).stdout.strip()
-        print(json.dumps({"revision": revision, "totals": rows,
+        print(json.dumps({"revision": revision, "totals": views,
                           "regions": [asdict(region) for region in regions]}, indent=2))
     else:
-        print(render(rows, args.format))
+        print("\n\n".join(render(rows, view, args.format) for view, rows in views.items()))
 
 
 if __name__ == "__main__":

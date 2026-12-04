@@ -8,6 +8,7 @@ certificate bits back into `Bool` formulas.
 
 namespace Crush.Alethe.BitBlast
 
+-- table4:begin alethe+cpc bitvectors lemma bitblast-circuit-lemmas
 /-! ## Ripple-carry addition -/
 
 /-- Carry into bit `i`: `c₀ = false`, `cᵢ₊₁ = (aᵢ ∧ bᵢ) ∨ ((aᵢ ⊕ bᵢ) ∧ cᵢ)`.
@@ -316,5 +317,6 @@ theorem getLsbD_append_of_ge {n m : Nat} (x : BitVec n) (y : BitVec m) (i : Nat)
     (h : m ≤ i) : (BitVec.append x y).getLsbD i = x.getLsbD (i - m) := by
   show (x ++ y).getLsbD i = _
   rw [BitVec.getLsbD_append, if_neg (Nat.not_lt.mpr h)]
+-- table4:end bitblast-circuit-lemmas
 
 end Crush.Alethe.BitBlast

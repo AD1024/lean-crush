@@ -10,6 +10,7 @@ namespace Crush.CPC
 universe u
 open Lean Meta Elab Tactic Crush
 
+-- table4:begin cpc quantifiers lemma skolemization-lemmas
 /-- The number of leading quantified variables of `type`: binders that are not hypotheses. -/
 private partial def quantifierCount (type : Expr) (count : Nat := 0) : MetaM Nat := do
   let .forallE _ domain body _ ← whnfR type | return count
@@ -21,7 +22,9 @@ private theorem notForallAtCounterexample {α : Sort u} (inst : Nonempty α)
     ¬predicate (@Classical.epsilon α inst fun x => ¬predicate x) := by
   classical
   exact Classical.epsilon_spec (Classical.not_forall.mp h)
+-- table4:end skolemization-lemmas
 
+-- table4:begin cpc quantifiers handler skolemize
 /-- `skolemize`: from `¬∀ x₁ … xₙ, F`, the body at cvc5's witnesses. The witnesses are
 read off the conclusion, so the two large statements are compared once and the choice
 terms are the decoder's own; each must then be the choice below the ones before it. -/
@@ -58,7 +61,9 @@ private def replaySkolemization : ReplayRuleHandler := fun ctx => do
       (← instantiateMVars inhabited) (Expr.lam name type inner info) proof
     quantified := inner.instantiate1 (← instantiateMVars witness)
   return some (← instantiateMVars proof)
+-- table4:end skolemize
 
+-- table4:begin cpc logic handler transport-and-scope
 /-- `eq_resolve`: `Q` from `P` and `P = Q` (or `P ↔ Q`), by transport. -/
 @[crush_replay_rule CPC "eq_resolve"]
 private def replayEqResolve : ReplayRuleHandler := fun ctx => do
@@ -121,7 +126,9 @@ private def replayProcessScope : ReplayRuleHandler := fun ctx => do
   let some proof := proof? | return none
   unless ← isDefEqGuarded (← inferType proof) ctx.target do return none
   return some proof
+-- table4:end transport-and-scope
 
+-- table4:begin cpc quantifiers handler instantiate
 @[crush_replay_rule CPC "instantiate"]
 private def replayInstantiation : ReplayRuleHandler := fun ctx => do
   let #[premise] := ctx.premises | return none
@@ -143,31 +150,41 @@ private def replayInstantiation : ReplayRuleHandler := fun ctx => do
     simp (failIfUnchanged := false) only
       [FinArrayView.toArray_ofArray, Int.toNat_natCast, Int.ofNat_eq_coe] at *
     first | assumption | grind (ematch := 0) only)))
+-- table4:end instantiate
 
+-- table4:begin cpc logic handler scope-by-search
 -- Propositional rules (`and_elim`, `cnf_*`, `equiv_elim1`, …) have no handler: the step
 -- prover's propositional skeleton proves them, whatever their atoms.
 register_replay_rule CPC low <<
   (scope ..) | (scope_body ..) | (process_scope ..) | (nary_cong ..) => by grind
 >>
+-- table4:end scope-by-search
 
+-- table4:begin cpc arithmetic handler linear-arithmetic
 register_replay_rule CPC low <<
   (arith_sum_ub ..) | (arith_trichotomy ..) | (int_tight_ub ..) |
   (int_tight_lb ..) | (arith_poly_norm ..) | (arith_poly_norm_rel ..) => by omega
 >>
+-- table4:end linear-arithmetic
 
+-- table4:begin cpc quantifiers handler instantiate-by-search
 register_replay_rule CPC low <<
   (instantiate ..) => by first | grind | (simp_all; omega)
 >>
+-- table4:end instantiate-by-search
 
+-- table4:begin cpc arithmetic handler arithmetic-reduction
 register_replay_rule CPC low <<
   (arith_reduction ..) => by repeat' constructor <;> omega
 >>
+-- table4:end arithmetic-reduction
 
 /-! ## Array rules
 
 SMT arrays decode as the total functions of `FinArrayView`, and `store` as an update on
 indices, so read-over-write follows from the definition of `store`. -/
 
+-- table4:begin cpc arrays handler read-over-write
 register_replay_rule CPC low <<
   (arrays_read_over_write ..) | (arrays_read_over_write_1 ..) |
   (arrays_read_over_write_contra ..) => by
@@ -185,6 +202,7 @@ register_replay_rule CPC low <<
       | (simp only [FinArrayView.store]; split <;> simp_all)
       | (simp only [FinArrayView.store, Int.ofNat_eq_coe]; split <;> first | omega | simp_all)
 >>
+-- table4:end read-over-write
 
 /-! ## Datatype rules
 
@@ -193,6 +211,7 @@ constructors, testers, and selectors. Testers decode as `x.ctorIdx = i` and sele
 projections, so a case split on the datatype value reduces every such conclusion to
 constructor equalities that `simp` decides. -/
 
+-- table4:begin cpc datatypes lemma datatype-case-analysis
 /-- Close `goal` by evaluation: reflexivity, `decide`, or `simp` with decision. -/
 private def closeByEvaluation (goal : MVarId) : TacticM Bool := do
   -- A tester of a value built by a definition, such as an array view, holds by unfolding.
@@ -249,7 +268,9 @@ private partial def datatypeCases (goal : MVarId) (fuel : Nat := 3) : TacticM Bo
     for subgoal in subgoals do
       unless ← datatypeCases subgoal.mvarId (fuel - 1) do return false
     return true
+-- table4:end datatype-case-analysis
 
+-- table4:begin cpc datatypes handler datatype-rules
 /-- `dt-cons-eq`: `C a₁ … aₙ = C b₁ … bₙ` against the conjunction of its field equations.
 Injectivity gives the conjunction over the fields as Lean types them; the solver's
 compares a `Nat` field through its cast. -/
@@ -273,15 +294,21 @@ private def replayConstructorEquality : ReplayRuleHandler := fun ctx => do
 private def replayDatatypeRule : ReplayRuleHandler := fun ctx => do
   unless ctx.rule.startsWith "dt" do return none
   ctx.runMetaWithScopeFallback fun goal => datatypeCases goal
+-- table4:end datatype-rules
 
+-- table4:begin cpc logic lemma ite-eq-lemma
 private theorem iteEqSelf {α : Sort u} (c : Prop) [Decidable c] (a b : α) :
     if c then (if c then a else b) = a else (if c then a else b) = b := by
   by_cases h : c <;> simp [h]
+-- table4:end ite-eq-lemma
 
+-- table4:begin cpc logic handler ite-eq
 register_replay_rule CPC <<
   (ite_eq ..) => by first | exact iteEqSelf _ _ _ | (split <;> simp_all)
 >>
+-- table4:end ite-eq
 
+-- table4:begin cpc arithmetic handler arithmetic-rewrites
 /-- cvc5's `arith-*` rewrites are linear identities; `omega` treats the large operands
 (purified `ite`s, array reads) as atoms. Specific handlers run first. -/
 @[crush_replay_rule CPC low]
@@ -291,12 +318,16 @@ private def replayArithmeticRewrite : ReplayRuleHandler := fun ctx => do
     | omega
     | (apply propext; constructor <;> intro <;> omega)
     | (constructor <;> intro <;> omega)))
+-- table4:end arithmetic-rewrites
 
+-- table4:begin cpc logic lemma ite-not-lemma
 /-- `ite-not-cond` between propositions, for any decision procedure of the two conditions. -/
 private theorem iteNotIff (c : Prop) [Decidable c] [Decidable (¬c)] (p q : Prop) :
     (if ¬c then p else q) ↔ (if c then q else p) := by
   by_cases h : c <;> simp only [h, not_true_eq_false, not_false_eq_true, if_true, if_false]
+-- table4:end ite-not-lemma
 
+-- table4:begin cpc logic handler ite-rewrites
 /-- cvc5's `ite-*` rewrites: core `ite` lemmas, else a case split on the top-level
 conditions only, so `ite`s inside large operands are never split. -/
 @[crush_replay_rule CPC low]
@@ -310,12 +341,14 @@ private def replayIteRewrite : ReplayRuleHandler := fun ctx => do
     | exact if_pos trivial
     | exact if_neg not_false
     | (split <;> first | rfl | contradiction | (split <;> first | rfl | contradiction | simp_all))))
+-- table4:end ite-rewrites
 
 /-! ## Quantifier rewrites
 
 cvc5 miniscopes, merges, and eliminates quantifiers; each rewrite is a classical
 equivalence that `simp` closes from these lemmas. -/
 
+-- table4:begin cpc quantifiers lemma quantifier-rewrite-support
 private theorem forallOrLeft {α : Sort u} {q : Prop} {p : α → Prop} :
     (∀ x, q ∨ p x) ↔ q ∨ ∀ x, p x := by
   refine ⟨fun h => (Classical.em q).imp id fun hq x => (h x).resolve_left hq, ?_⟩
@@ -453,7 +486,9 @@ elab "crush_dt_split" : tactic => do
       saved.restore
       trace[crush.replay] "crush_dt_split, variable {index}: {error.toMessageData}"
   throwError "crush_dt_split: no variable splits into the other side's variables"
+-- table4:end quantifier-rewrite-support
 
+-- table4:begin cpc quantifiers handler quantifier-rewrites
 -- `(∀ x y, F) = (∀ y x, F)`: each side is an instance of the other.
 register_replay_rule CPC <<
   (quant_var_reordering ..) => by
@@ -490,5 +525,6 @@ register_replay_rule CPC low <<
           forallNeOr, forallNeOr', forallNe, forall_const, eq_iff_iff]; done)
       | grind
 >>
+-- table4:end quantifier-rewrites
 
 end Crush.CPC
