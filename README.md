@@ -24,15 +24,9 @@ Commands marked **Host** run on the evaluation machine. Commands marked
 ### Requirements
 
 - A Linux machine with Git and Docker installed, and permission to run Docker.
-- Native amd64 (x86-64) execution. The LeanHammer lane uses Zipperposition, which
-  has no arm64 Linux release; the image build checks that it runs and stops on
-  arm64. An arm64 image for the other lanes can be built with
-  `--build-arg LEANHAMMER_LANE=false`, but `run-experiments.sh` measures every
-  lane, so do not use such an image for the full evaluation.
+- Native amd64 (x86-64) execution; the image build stops on arm64.
 - Internet access to GitHub, package repositories, and Lean cache servers.
-- Time: plan for a day. On an Apple M1 Pro the proof attempts alone take about
-  10 hours, nearly half of it LeanHammer on PLean; setup comes on top and takes
-  longer when dependencies must build from source.
+- Time: plan for a day, longer when dependencies must build from source.
   Budget approximately 32 GB RAM and 100 GB free disk space.
 
 ### Clone the artifact and build the image
@@ -40,7 +34,7 @@ Commands marked **Host** run on the evaluation machine. Commands marked
 **Host:**
 
 ```bash
-git clone --branch tacas-ae https://github.com/AD1024/lean-crush.git lean-crush-artifact
+git clone --branch tacas-evals https://github.com/AD1024/lean-crush.git lean-crush-artifact
 cd lean-crush-artifact
 
 docker build \
@@ -52,16 +46,11 @@ docker build \
 The UID/GID arguments
 make files created in the mounted checkout belong to your host user.
 
-The tag is the version the paper reports. The LeanHammer lane, the replay of
-CPC certificates and the count of what Crush adds to LeanHammer are on branch
-`tacas-evals`: to run that version, clone with `--branch tacas-evals` instead.
+To reproduce the version the paper reports, clone with `--branch tacas-ae` and
+follow the README of that checkout.
 
 The image installs Ubuntu 24.04, Lean 4.32.2 and 4.24.0, external cvc5 1.3.4,
 Z3 5.1.0, Matplotlib 3.11.2, and the native compilation and PDF-rendering tools.
-For the LeanHammer lane it also downloads the Zipperposition 2.1 binary that
-lean-auto fetches when a benchmark tree is built, and proves a formula with it.
-LeanHammer itself, Duper, lean-auto, lean-smt and the premise selector are
-fetched and built by the benchmark scripts at their pinned revisions.
 
 ### Start a container and open its shell
 
@@ -142,7 +131,7 @@ Choose a `PROFILES` value below and use a separate output directory for each run
 | `crush-portfolio` | Crush's default mode: CPC replay, then core-guided reconstruction |
 | `crush-cpc` | Crush with CPC replay alone |
 | `crush-verify` | Crush trusting SMT results |
-| `crush-alethe` | Crush with Alethe replay alone (not in the full run by default) |
+| `crush-alethe` | Crush with Alethe replay alone |
 | `auto-smt` | lean-auto |
 | `duper-only` | Duper |
 | `grind-only` | grind |
@@ -197,9 +186,6 @@ Duper, `grind`, lean-smt, LeanHammer, Crush trusting SMT results, Crush with
 CPC replay alone, and Crush in its default mode, which combines CPC replay with
 core-guided reconstruction. The harness
 also measures four Loom VCs, which are excluded from the paper plots and tables.
-The tagged version replays Alethe certificates where this one replays CPC; to
-also measure the strict Alethe lane here, start the run with
-`CRUSH_MODES="verify alethe cpc portfolio"`.
 
 Leave the benchmark settings at their defaults. The five-second limit applies
 to each SMT query (a VC may be split into multiple queries by the VCG backend). Preprocessing, proof
@@ -323,12 +309,11 @@ python3 scripts/count_replay_effort.py --format json \
   > BenchmarkResults/docker-eval/figures/implementation-effort.json
 ```
 
-On branch `tacas-evals` the expected totals are **61 handlers, 336 handler LoC,
+The expected totals are **61 handlers, 336 handler LoC,
 1,395 lemma LoC, and 1,731 total LoC** for Alethe and **74, 528, 1,393, and
 1,921** for CPC, of which **53, 305, 1,218, and 1,523** are counted in both. The
-paper's table is the Alethe table of the tagged version: **55, 256, 797, and
-1,053**. The Markdown file is directly readable; the TeX file holds one
-includable table per protocol, not a standalone document, and `--protocol alethe`
+Markdown file is directly readable; the TeX file holds one includable table for
+each, not a standalone document, and `--protocol alethe`
 or `--protocol cpc` prints a single table. JSON records the source revision and
 counted regions. The counting conventions are described in
 [`scripts/replay-effort.md`](scripts/replay-effort.md) under “Scope and units.”
@@ -380,14 +365,14 @@ on the host; no graphical viewer is required inside the container.
 
 ### Matching tables and figures
 
-In figures and tables shown in the following files, `crush-portfolio` is Crush's default mode, which replays the CPC certificate and falls back to core-guided reconstruction; `crush-cpc` counts CPC replay alone; `crush-verify` trusts the SMT verdict. The default mode ends with a retry on an Alethe certificate; `figures/tables.md` says under **Proof Reconstruction** how many calls that retry closed. In the tagged version, and in the archived reference results, the certificate is Alethe: `crush-alethe` is the lane that counts its replay alone.
+In figures and tables shown in the following files, `crush-portfolio` is Crush's default mode, which replays the CPC certificate and falls back to core-guided reconstruction; `crush-cpc` counts CPC replay alone; `crush-verify` trusts the SMT verdict.
 
 | Paper location | Output to inspect | How to read it |
 |---|---|---|
 | **Figure 11, §6.1:** verification coverage and runtime | `figures/coverage-over-time-curated.pdf`, `figures/coverage-over-time-cashmere.pdf`, `figures/coverage-over-time-velvet.pdf`, `figures/coverage-over-time-plean.pdf` | The four panels are separate PDFs, in paper reading order. Curve coordinates are in `figures/coverage-over-time.tsv`. |
 | **Table 2, §6.2:** pairwise comparison with proof reconstruction | `figures/tables.md`, heading **Pairwise Matched VCs**; `comparison.tsv` in each of `curated/`, `corpora/`, and `plean/` | Use `crush-portfolio`. Read Crush-only, baseline-only, both-solved counts, and mean/SD times on the both-solved VCs. Exclude the raw TSV rows for `loom`. |
 | **Figure 12, §6.3:** proof reconstruction coverage | `figures/reconstruction-over-time-curated.pdf`, `figures/reconstruction-over-time-cashmere.pdf`, `figures/reconstruction-over-time-velvet.pdf`, `figures/reconstruction-over-time-plean.pdf` | Separate PDFs for the four panels. Curve coordinates are in `figures/reconstruction-over-time.tsv`. |
-| **Table 3, §6.3:** proof reconstruction failures | `figures/reconstruction-failures-table.pdf`; `figures/tables.md`, heading **Reconstruction Failures**; each suite directory's `reconstruction-failures.tsv` | The artifact breaks failures down by suite. The paper aggregates across its four suites, separately for the strict replay lane (CPC here, Alethe in the tagged version) and combined reconstruction. Use `reconstruction-summary.tsv` for the SMT-discharged cohort denominators. |
+| **Table 3, §6.3:** proof reconstruction failures | `figures/reconstruction-failures-table.pdf`; `figures/tables.md`, heading **Reconstruction Failures**; each suite directory's `reconstruction-failures.tsv` | The artifact breaks failures down by suite. The paper aggregates across its four suites, separately for the strict replay lane and combined reconstruction. Use `reconstruction-summary.tsv` for the SMT-discharged cohort denominators. |
 | **Table 4, §6.3:** replay implementation effort | `figures/implementation-effort.md`, `.tex`, and `.json` | Counted from the source by the figures step, or by the Table 4 commands in Step 3; no benchmark measurements are needed. The paper's table is the one headed **Alethe**; the **CPC** table is its counterpart for CPC certificates. |
 | **Table 5, Appendix D:** trusted SMT pairwise comparison | `figures/comparison-trusted.tsv` | Generated by the optional Table 5 command in Step 3; uses `crush-verify` rather than `crush-portfolio`. |
 
