@@ -14,7 +14,9 @@ open Lean Meta Elab Tactic Crush
 /-- The number of leading quantified variables of `type`: binders that are not hypotheses. -/
 private partial def quantifierCount (type : Expr) (count : Nat := 0) : MetaM Nat := do
   let .forallE _ domain body _ ← whnfR type | return count
-  if domain.hasLooseBVars || (← isProp domain) then return count
+  -- Typing a domain that mentions an earlier variable would throw; it ends the count.
+  if domain.hasLooseBVars then return count
+  if ← isProp domain then return count
   quantifierCount body (count + 1)
 
 private theorem notForallAtCounterexample {α : Sort u} (inst : Nonempty α)

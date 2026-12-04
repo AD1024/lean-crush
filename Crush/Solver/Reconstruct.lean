@@ -698,7 +698,8 @@ private partial def splitSearch (g : MVarId) (finishers : Array (TSyntax `tactic
     (onlyFiniteEnums := false) (onlyTargetArgumentTypes := false)
     (onlyComputationallyScrutinized := false) (ruleFuel : Nat := 2) : TacticM Bool :=
     g.withContext do
-  if finishCurrent && (← finishOne g finishers ruleFuel) then return true
+  if finishCurrent then
+    if ← finishOne g finishers ruleFuel then return true
   if fuel == 0 then return false
   for fv in ← splittableFVars g onlyFiniteEnums onlyTargetArgumentTypes
       onlyComputationallyScrutinized do
