@@ -61,5 +61,3 @@ proofs is not confined to the final stage.
   timeouts or search bounds.
 
 The {ref "configuration"}[Configuration Reference] documents every option.
-The {ref "benchmarks"}[Benchmarks] chapter explains the recorded coverage,
-reconstruction, and timing measurements.

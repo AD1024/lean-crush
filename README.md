@@ -181,18 +181,6 @@ Runnable examples live in [`Test/`](Test/), with verification conditions in
 [`Test/CaseStudies/`](Test/CaseStudies/) and optional Mathlib integration in
 [`MathlibTest/`](MathlibTest/).
 
-Recorded results are in [`BENCHMARKS.md`](BENCHMARKS.md) and the manual's
-[coverage and reconstruction figures](https://ad1024.github.io/lean-crush/Benchmarks/).
-To rerun the experiments (the first run builds the benchmark projects and can take
-hours; `--suites curated` is the smallest suite):
-
-```sh
-bash run-experiments.sh
-```
-
-The [benchmark script guide](scripts/README.md) covers prerequisites, resuming runs,
-plotting, and individual harnesses.
-
 ## Citation
 ```bibtex
 @misc{he2026crushextensibleproofautomation,

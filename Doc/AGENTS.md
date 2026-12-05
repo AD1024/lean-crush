@@ -38,9 +38,7 @@ Read these files in order:
 2. `Crush.lean` for the public modules exported by `import Crush`.
 3. `Crush/Frontend/Tactic.lean` for the actual end-to-end control flow.
 4. `Crush/Frontend/Config.lean` for every supported option and its semantics.
-5. `scripts/README.md` before changing search bounds, instantiation,
-   reconstruction, or query shaping.
-6. The closest file under `Test/` before modifying a subsystem.
+5. The closest file under `Test/` before modifying a subsystem.
 
 The published user documentation is implemented under `Doc/Verso/`. User-visible
 changes must keep the README and Verso manual synchronized.
@@ -95,11 +93,7 @@ fallback.
 | `Test/CaseStudies/` | Ported Lean-auto, Loom, Velvet, and Cashmere obligations |
 | `MathlibTest/` | Optional Mathlib integration package |
 | `Doc/Verso/` | Executable user manual and GitHub Pages build |
-| `scripts/` | Corpus and Curated benchmark harnesses |
 | `.github/workflows/` | Core CI and documentation deployment |
-
-`BenchmarkResults/` contains generated measurements. Do not commit benchmark
-output unless the user explicitly requests a recorded result set.
 
 ## Translation Terminology
 
@@ -162,8 +156,7 @@ lowerings representation-compatible.
 - Use `SymM` where a hot loop performs repeated normalization, type inference, or
   definitional equality and can benefit from shared symbolic caches. Do not move
   ordinary one-shot metaprogramming into `SymM` without evidence.
-- Search-bound changes require focused tests and downstream benchmark comparison
-  (`scripts/README.md`).
+- Search-bound changes require focused tests and downstream benchmark comparison.
 
 ### Process and packaging
 
@@ -275,10 +268,10 @@ Use `backend = "none"` to inspect translation independently of solver behavior.
 Run the saved script directly with the configured solver when distinguishing a
 translation bug from solver incompleteness.
 
-For search or performance changes, use the benchmark harnesses described in
-`scripts/README.md`. Record solver versions, repository commits, trust mode,
-timeouts, dirty state, coverage, matched-goal latency, and tail latency. A faster
-warm build is not evidence of a faster tactic.
+For search or performance changes, compare on benchmarks and record solver
+versions, repository commits, trust mode, timeouts, dirty state, coverage,
+matched-goal latency, and tail latency. A faster warm build is not evidence of
+a faster tactic.
 
 ## Testing Expectations
 
