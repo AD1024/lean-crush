@@ -124,10 +124,23 @@ example (β : Nat → Type) (G : ((n : Nat) → β n) → Int) :
     ∃ k : (n : Nat) → β n, G k = 0 := by
   crush
 
--- A variable whose type depends on a fixed value.
-/-- error: crush: cannot translate the dependent type -/
+-- A closed instance such as `Fin 5` is an opaque sort of its own, so this false goal
+-- gets a model rather than a refusal.
+/-- error: crush: could not prove the goal -/
 #guard_msgs(error, substring := true) in
 example (x y : Fin 5) : x = y := by
+  crush
+
+-- The opaque sort of a closed type that may be empty is guarded: `Fin 0` has no
+-- elements, so neither existential is provable.
+/-- error: crush: could not prove the goal -/
+#guard_msgs(error, substring := true) in
+example : ∃ _ : Fin 0, True := by
+  crush
+
+/-- error: crush: could not prove the goal -/
+#guard_msgs(error, substring := true) in
+example (p : Fin 0 → Prop) : ∃ x, p x := by
   crush
 
 -- A dependent function from the context, applied to a value: `c 0` has type `β 0`.
@@ -181,9 +194,8 @@ correctly. Each goal below is true, was proved before this check, and is now
 refused. They are kept here so the cost is visible, and so that a later change
 that accepts them again shows up here as a deliberate decision. -/
 
--- A type that depends on a fixed value.
-/-- error: crush: cannot translate the dependent type -/
-#guard_msgs(error, substring := true) in
+-- A type that depends on a fixed value: accepted again, deliberately. A closed
+-- instance cannot vary under a quantifier, so its own opaque sort is sound.
 example (f : Fin 5 → Int) (x y : Fin 5) (h1 : f x = 1) (h2 : f y = 2) : x ≠ y := by
   crush
 

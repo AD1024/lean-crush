@@ -428,4 +428,23 @@ def replayBitBlastAdd : ReplayRuleHandler := fun ctx => replayBitBlast ctx false
 @[crush_replay_rule "bv_bitblast_step_bvmult"]
 def replayBitBlastMul : ReplayRuleHandler := fun ctx => replayBitBlast ctx true
 
+/-- CPC names every bit-blasting step `bv_bitblast_step`; dispatch on the blasted term. -/
+@[crush_replay_rule CPC "bv_bitblast_step"]
+def replayCpcBitBlast : ReplayRuleHandler := fun ctx => do
+  let target ← instantiateMVars ctx.target
+  let lhs? : Option Expr := match target.consumeMData.eq? with
+    | some (_, lhs, _) => some lhs
+    | none => match target.consumeMData.iff? with
+      | some (lhs, _) => some lhs
+      | none => none
+  let some lhs := lhs? | return none
+  let lhs := lhs.consumeMData
+  if lhs.isAppOfArity ``HAdd.hAdd 6 then replayBitBlast ctx false
+  else if lhs.isAppOfArity ``HMul.hMul 6 then replayBitBlast ctx true
+  else if lhs.isAppOfArity ``Eq 3 then replayBitBlastEqual ctx
+  else if lhs.isAppOf ``BitVec.extractLsb || lhs.isAppOf ``BitVec.extractLsb' ||
+      lhs.isAppOfArity ``HAppend.hAppend 6 || lhs.isAppOf ``BitVec.append then
+    replayBitBlastBits ctx
+  else return none
+
 end Crush.Alethe.BitBlastRules

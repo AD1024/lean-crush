@@ -21,6 +21,14 @@ inductive Sexp where
 
 namespace Sexp
 
+/-- Structural hash, for memoizing work on repeated terms. -/
+protected partial def hash : Sexp → UInt64
+  | .atom s => mixHash 1 (Hashable.hash s)
+  | .str s => mixHash 2 (Hashable.hash s)
+  | .list xs => xs.foldl (fun h x => mixHash h x.hash) 3
+
+instance : Hashable Sexp := ⟨Sexp.hash⟩
+
 -- The list helper exposes structural descent through nested arrays.
 mutual
   /-- Render back to text (round-trips structurally, not byte-for-byte). -/

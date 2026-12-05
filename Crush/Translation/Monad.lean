@@ -182,6 +182,9 @@ structure TranslateState where
       Datatype sorts retain their instantiated Lean types. Absence is not an error — a symbol with no recorded term
       simply makes replay decline that step. -/
   nameToExpr : Std.HashMap String Expr := {}
+  /-- Lean constants left uninterpreted: applied as SMT functions without a lowering,
+  handler, or datatype encoding. Their equations are what the solver lacks. -/
+  uninterpretedHeads : Std.HashSet Name := {}
   /-- Name-collision counter: how many times each sanitized base name is taken. -/
   usedNames  : Std.HashMap String Nat := {}
   /-- Requested derived symbol → collision-free allocated symbol. -/

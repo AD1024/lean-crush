@@ -21,10 +21,18 @@ structure Wrap where
 example (a b c : Wrap) (h : a = b) (h2 : b = c) : a = c := by crush
 example (f : Wrap → Int) (a b : Wrap) (h : a = b) (h2 : f a = 3) : f b = 3 := by crush
 
--- An opaque sort must not gain datatype semantics.
+-- `Fin 5` is closed, so `Wrap` is a datatype over its opaque sort and gets structure
+-- eta: this true goal is now proved.
+example (a b : Wrap) (h : a.val = b.val) : a = b := by crush
+
+-- A field Crush refuses keeps its structure opaque, and an opaque sort must not gain
+-- datatype semantics.
+structure WrapFun where
+  val : (n : Nat) → Fin (n + 1)
+
 /-- error: crush: could not prove the goal -/
 #guard_msgs(error, substring := true) in
-example (a b : Wrap) (h : a.val = b.val) : a = b := by crush
+example (a b : WrapFun) (h : a.val 0 = b.val 0) : a = b := by crush
 
 structure Sig where
   α : Type

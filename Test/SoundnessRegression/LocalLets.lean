@@ -80,6 +80,7 @@ theorem withHave (f : Int → Int) (a b : Int) (h : f a = b) (h2 : f b = a) :
 -- Alethe replay (cvc5).
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem withLet (f : Int → Int) (a b : Int) :
     let x := f a; x = b → f b = a → f (f x) = b := by
   intro x h h2
@@ -87,6 +88,7 @@ theorem withLet (f : Int → Int) (a b : Int) :
 
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem withLet2 (f : Int → Int) (a b : Int) (h : f a = b) (h2 : f b = a) :
     f (f (f a)) = b := by
   let y : Int := a
@@ -96,6 +98,7 @@ theorem withLet2 (f : Int → Int) (a b : Int) (h : f a = b) (h2 : f b = a) :
 
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 theorem withHaveAlethe (f : Int → Int) (a b : Int) (h : f a = b) (h2 : f b = a) :
     f (f (f a)) = b := by
   have hy : f a = b := h

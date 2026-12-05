@@ -79,6 +79,10 @@ it and `unsat` with it — verified directly against z3. -/
 
 theorem ho_funext (f g : Int → Int) (h : ∀ x, f x = g x) : f = g := by crush
 
+-- A goal that is itself an equation between functions is opened by `funext` before
+-- translation; for a hypothesis about function values the axiom does the work.
+theorem ho_funext_contrapositive (f g : Int → Int) (h : f ≠ g) : ∃ x, f x ≠ g x := by crush
+
 -- The `Nat` shape needs the well-formedness guards on the arrow encoding: the axiom's
 -- pointwise binders range over `Int`, where two `Nat` functions need not agree, and the
 -- hypothesis only constrains them at nonnegative arguments.
@@ -163,13 +167,18 @@ theorem native_ho_except_bind_translation {alpha beta epsilon}
 
 /-! ## The higher-order proofs are kernel-checked, not trusted
 
-`ho_funext` is the function-equality shape that needs `funext` to reconstruct. Its
-axiom set is the standard-library trio, with **no `crushSorry`** — so the solver and
-the encoding are outside the trusted base; the kernel re-checked the proof. -/
+`ho_funext` is the function-equality shape that needs `funext`. Its axioms are `funext`'s
+own, and `ho_funext_contrapositive`'s the standard-library trio, with **no `crushSorry`**
+— so the solver and the encoding are outside the trusted base; the kernel re-checked the
+proofs. -/
 
-/-- info: 'ho_funext' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'ho_funext' depends on axioms: [Quot.sound] -/
 #guard_msgs in
 #print axioms ho_funext
+
+/-- info: 'ho_funext_contrapositive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ho_funext_contrapositive
 
 /-! ## Negative cases — must be REJECTED
 
@@ -270,3 +279,22 @@ theorem eta_mdata_between_binders (g : Int → Int → Int) (F : (Int → Int �
   crush
 
 end EtaReducedLambda
+
+/-! An equation between functions in the goal is opened by extensionality before
+translation, so the solver compares applications instead of function values. -/
+namespace FunctionEquationGoal
+
+theorem predicates (p q : Nat → Prop) (h : ∀ x, p x ↔ q x) : p = q := by crush
+
+/-- Church numerals: `3 * (2 + (3 + 3)) = 3 * (2 * (2 + 2))`. -/
+theorem church_tower {α : Type}
+    (add mul : ((α → α) → (α → α)) → ((α → α) → (α → α)) → ((α → α) → (α → α)))
+    (hadd : ∀ x y f n, add x y f n = (x f) ((y f) n))
+    (hmul : ∀ x y f, mul x y f = x (y f))
+    (two three : (α → α) → (α → α))
+    (htwo : ∀ f x, two f x = f (f x))
+    (hthree : ∀ f x, three f x = f (f (f x))) :
+    mul three (add two (add three three)) = mul three (mul two (add two two)) := by
+  crush [hadd, hmul, htwo, hthree]
+
+end FunctionEquationGoal

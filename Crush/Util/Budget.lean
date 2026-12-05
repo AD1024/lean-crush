@@ -5,8 +5,8 @@ import Lean
 
 Normalization and ground instantiation run `simp` as an optimization. A looping simp
 set, a large term, or a heartbeat limit inside such a call must not abort `crush`:
-the step is skipped and its input kept unchanged. Alethe replay with a fallback after it
-gets half of the heartbeats left, kernel check included. The pre-SMT pass gets
+the step is skipped and its input kept unchanged. Certificate replay with a fallback after
+it gets three quarters of the heartbeats left, kernel check included. The pre-SMT pass gets
 `crush.preReconstruct.heartbeats`, so a speculative search cannot keep the goal from the
 solver.
 -/
@@ -40,9 +40,11 @@ def withLocalBudget {α : Type} (action : MetaM α) : MetaM (Option α) := do
     saved.restore
     return none
 
-/-- Run `action` on at most half of the heartbeats left, so a fallback after it keeps the
-rest. Unlimited when `maxHeartbeats` is 0. -/
-def withHalfHeartbeats {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+/-- Run `action` on at most three quarters of the heartbeats left, so a fallback after it
+keeps the rest. Replay advances step by step through a certificate that can have thousands
+of steps, while the fallback's finishers succeed early or not at all, so replay gets the
+larger share. Unlimited when `maxHeartbeats` is 0. -/
+def withReplayHeartbeats {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
     [MonadReaderOf Core.Context m] [MonadWithReaderOf Core.Context m] {α : Type}
     (action : m α) : m α := do
   let ctx ← readThe Core.Context
@@ -50,7 +52,7 @@ def withHalfHeartbeats {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
   let now ← IO.getNumHeartbeats
   let remaining := ctx.maxHeartbeats - (now - ctx.initHeartbeats)
   withTheReader Core.Context
-    ({ · with maxHeartbeats := max 1 (remaining / 2), initHeartbeats := now }) action
+    ({ · with maxHeartbeats := max 1 (remaining / 4 * 3), initHeartbeats := now }) action
 
 /-- Run `action` on at most `limit` heartbeats (raw, as `Core.Context.maxHeartbeats`) and at
 most half of the heartbeats left. A `limit` of 0 keeps the enclosing limit. -/

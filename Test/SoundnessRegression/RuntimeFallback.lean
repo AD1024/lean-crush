@@ -100,9 +100,11 @@ run_meta runTacticTest do
   let cfg : Crush.Config := { trust := .reconstruct, reconstruct := .auto }
   let some parsed := Alethe.parseProof certificate | throwError "bad test certificate"
   let saved ← saveState
+  -- A step's budget contains a runtime failure of its handler: the step, which has no
+  -- premise, is set aside and the certificate is left without an empty clause. An engine
+  -- that let the failure through would raise it here.
   let reachesRuntimeFailure ← tryCatchRuntimeEx (do
-    discard <| Alethe.replay parsed (SMT.parseSexps certificate) {} {}
-    pure false
+    return (← Alethe.replay parsed (SMT.parseSexps certificate) {} {}).toOption.isNone
   ) fun exception => pure exception.isMaxRecDepth
   restoreState saved
   unless reachesRuntimeFailure do

@@ -1,4 +1,5 @@
 import Lean
+import Crush.Translation.Attr
 
 /-!
 # Automatic unfolding: `@[crush_unfold]` and `@[crush_defeq]`
@@ -179,6 +180,103 @@ def relevantReducibleRewriteLemmas (seeds : Array Name) (excluded : Std.HashSet 
     for eqn in eqns do
       let some eqnInfo := (← getEnv).find? eqn | continue
       for c in eqnInfo.type.getUsedConstants do
+        unless seen.contains c do frontier := frontier.push c
+  return names
+
+/-- Equations of unmarked definitions declared in the current file and reachable from
+`seeds`, so a specification predicate such as `isPrime` is interpreted rather than left
+as an uninterpreted symbol.
+
+Library definitions are left alone: their meaning reaches the query through lowerings,
+hints, and `@[crush_unfold]`. Monadic programs, instances, internal and very large
+definitions are skipped, and relevance is transitive through the equations, as for
+`@[crush_unfold]`. -/
+def relevantLocalUnfoldLemmas (seeds : Array Name) (excluded : Std.HashSet Name := {}) :
+    MetaM (Array Name) := do
+  let env ← getEnv
+  let marked := crushUnfoldExt.getState env
+  let mut frontier := seeds
+  let mut seen : Std.HashSet Name := excluded
+  let mut names : Array Name := #[]
+  while !frontier.isEmpty do
+    let n := frontier.back!
+    frontier := frontier.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    unless (← getEnv).getModuleIdxFor? n |>.isNone do continue
+    if n.isInternalDetail || marked.contains n then continue
+    -- A definition with its own lowering is translated by it, not by its equations.
+    if hasLoweringsForInEnv (← getEnv) n ||
+        (crushResultLoweringExt.getState (← getEnv)).contains n then continue
+    let some (.defnInfo info) := (← getEnv).find? n | continue
+    if (← isInstance n) || info.hints.isAbbrev && (← Lean.isReducible n) then continue
+    if (← getReducibilityStatus n) == .irreducible then continue
+    -- A definition built on an admitted axiom is not unfolded behind the user's back.
+    let bodyConstants := info.value.getUsedConstants
+    if bodyConstants.contains ``sorryAx || bodyConstants.contains `Crush.crushSorry then
+      continue
+    let eqns := (← eqnLemmasFor n .unfold).filter (!excluded.contains ·)
+    if eqns.isEmpty then continue
+    let mut usable := true
+    for eqn in eqns do
+      let some eqnInfo := (← getEnv).find? eqn | usable := false; break
+      let used := eqnInfo.type.getUsedConstants
+      -- Monadic code and huge bodies would swamp the query.
+      if used.contains ``Bind.bind || used.contains ``Pure.pure ||
+          eqnInfo.type.approxDepth.toNat > 64 then
+        usable := false; break
+    unless usable do continue
+    names := names ++ eqns
+    for eqn in eqns do
+      let some eqnInfo := (← getEnv).find? eqn | continue
+      for c in eqnInfo.type.getUsedConstants do
+        unless seen.contains c do frontier := frontier.push c
+  return names
+
+/-- Core library facts for operations that have no SMT lowering, keyed by the operation.
+Each entry is a structural equation that the query needs to say anything about the
+operation: without them, `List.length` or `Array.extract` is an uninterpreted symbol. -/
+def libraryTheory : List (Name × List Name) := [
+  (``List.length, [``List.length_nil, ``List.length_cons]),
+  (``List.toArray, [``List.size_toArray]),
+  (``List.replicate, [``List.length_replicate]),
+  (``List.range, [``List.length_range]),
+  (``List.sum, [``List.sum_nil, ``List.sum_cons]),
+  (``List.find?, [``List.find?_nil, ``List.find?_cons]),
+  (``List.erase, [``List.erase_nil, ``List.erase_cons]),
+  (``List.append, [``List.nil_append, ``List.cons_append, ``List.length_append]),
+  (``Array.extract, [``Array.size_extract, ``Array.extract_zero, ``Array.size_eq_zero_iff]),
+  (``Array.filter, [``Array.filter_empty, ``Array.filter_push, ``Array.size_eq_zero_iff]),
+  (``Array.sum, [``Array.sum_empty, ``Array.sum_push, ``Array.size_eq_zero_iff]),
+  (``Array.append, [``Array.size_append, ``Array.empty_append, ``Array.append_empty]),
+  (``Array.replicate, [``Array.size_replicate]),
+  (``Array.map, [``Array.size_map, ``Array.map_empty]),
+  (``Array.flatten, [``Array.flatten_empty]),
+  (``Array.toList, [``Array.length_toList, ``Array.toList_empty])]
+
+/-- The library facts of `libraryTheory` for the operations reachable from `seeds`,
+transitively through the facts' statements: `List.size_toArray` brings in
+`List.length`. `++` is keyed by its instance, since `HAppend.hAppend` alone does not say
+which append it is. -/
+def relevantLibraryLemmas (seeds : Array Name) (excluded : Std.HashSet Name := {}) :
+    MetaM (Array Name) := do
+  let env ← getEnv
+  let mut seen : Std.HashSet Name := {}
+  let mut names : Array Name := #[]
+  let mut frontier := seeds
+  while !frontier.isEmpty do
+    let op := frontier.back!
+    frontier := frontier.pop
+    if seen.contains op then continue
+    seen := seen.insert op
+    if op == ``List.instAppend then frontier := frontier.push ``List.append
+    if op == ``Array.instAppend then frontier := frontier.push ``Array.append
+    let some lemmas := libraryTheory.lookup op | continue
+    for lemma in lemmas do
+      if !env.contains lemma || excluded.contains lemma || names.contains lemma then continue
+      names := names.push lemma
+      let some info := env.find? lemma | continue
+      for c in info.type.getUsedConstants do
         unless seen.contains c do frontier := frontier.push c
   return names
 

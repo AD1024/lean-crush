@@ -40,6 +40,13 @@ structure Fact where
   /-- Equation facts remain quantified SMT fallbacks but are not normalized by
   their own rewrite rule. -/
   isEquation : Bool := false
+  /-- Added automatically (local unfolding, library facts) rather than requested: a fact
+  the translation cannot encode consistently is dropped instead of failing the query. -/
+  optional : Bool := false
+  /-- Held back for a last query after the others fail. Used for library facts, which can
+  send a solver into a loop on goals that do not need them (`List.sum_cons` over a
+  quantified list). Instances and specializations inherit the flag. -/
+  deferred : Bool := false
   /-- Generate bounded ground instances before SMT translation. Enabled for
   explicit hints, selected library premises, and local hypotheses when `*` is
   present in an explicit hint list. -/
@@ -261,6 +268,29 @@ def collectFactsWithRewrite (goal : MVarId) (hints : Hints := {})
       descr := "negated goal"
       negated := true }
     return { facts, rewriteLemmas, selectedPremises }
+
+/-- Equations for the constants a translation left uninterpreted (`heads`): those of
+local definitions, followed transitively, and the library facts of `libraryTheory`.
+Returns the new optional facts and the local equations, which also normalize facts.
+All are `deferred` to a last query (see `runCrush`): extra quantified equations can slow
+the solver on goals that never needed them. -/
+def automaticEquationFacts (heads : Array Name) (existing : Array Fact)
+    (excluded : Std.HashSet Name := {}) : MetaM (Array Fact × Array Name) := do
+  let present : Std.HashSet String := existing.foldl (·.insert ·.descr) {}
+  let localLemmas ← relevantLocalUnfoldLemmas heads excluded
+  let libraryLemmas ← relevantLibraryLemmas heads excluded
+  trace[crush] "automatic equations: local {localLemmas}, library {libraryLemmas}"
+  let mut facts := #[]
+  let mut rewrites := #[]
+  for (lemName, library) in localLemmas.map (·, false) ++ libraryLemmas.map (·, true) do
+    if present.contains s!"eqn {lemName}" then continue
+    let proof ← mkConstWithFreshMVarLevels lemName
+    let ty ← inferType proof
+    unless ← isProp ty do continue
+    facts := facts.push {
+      prop := ty, proof := proof, descr := s!"eqn {lemName}", isEquation := true
+      optional := true, instantiateTerms := library, deferred := true }
+  return (facts, rewrites)
 
 /-- Compatibility wrapper returning only the collected fact array. -/
 def collectFacts (goal : MVarId) (hints : Hints := {}) (autoUnfold : Bool := true) :

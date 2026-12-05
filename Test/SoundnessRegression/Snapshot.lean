@@ -39,6 +39,7 @@ theorem rejectsUncheckedHint : False := by
 -- Forced Alethe mode bypasses the selected-fact shortcut and pre-SMT strategies.
 set_option crush.backend "cvc5" in
 set_option crush.reconstruct "alethe" in
+set_option crush.reconstruct.fallback false in
 /-- error: crush: Alethe replay failed with kernel-reject -/
 #guard_msgs(error, substring := true) in
 theorem rejectsUncheckedHintDuringReplay : False := by

@@ -134,12 +134,27 @@ example {α : Type} (x : α) : List.head? [x] = .some x := by crush u[List.head?
 `∀ x y : Empty, x = y` is *true* in Lean (vacuously — `Empty` has no values), and
 lean-auto **proves** it, but documents that mapping `Empty` to a nonempty SMT sort is
 unsound. lean-crush instead eliminates local empty values in Lean before translation.
-A quantified empty domain with no local inhabitant remains a sound refusal because SMT
-sorts are nonempty. -/
+A quantifier over an empty domain is guarded like any other: no value of the SMT sort
+satisfies the guard, so the quantified formula holds in the encoding as it does in Lean,
+also when its variables are not used. -/
 
 set_option crush.trust "reconstruct" in
 theorem empty_values_equal (x y : Empty) : x = y := by crush
 
-/-- error: crush: could not prove the goal -/
-#guard_msgs(error, substring := true) in
-example (_ : ¬ (∀ x y : Empty, False)) : False := by crush
+set_option crush.trust "reconstruct" in
+theorem empty_quantifier_vacuous (h : ¬ (∀ _ _ : Empty, False)) : False := by crush
+
+/-- info: 'empty_quantifier_vacuous' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms empty_quantifier_vacuous
+
+-- The vacuous hypothesis itself proves nothing, for `Empty` or a type that may be empty.
+example (h : ∀ _ _ : Empty, False) : True := by
+  fail_if_success (have : False := by crush)
+  trivial
+example (α : Type) (h : ∀ _ _ : α, False) : True := by
+  fail_if_success (have : False := by crush)
+  trivial
+example (α : Type) (h : ¬ (∀ _ _ : α, False)) : True := by
+  fail_if_success (have : False := by crush)
+  trivial
