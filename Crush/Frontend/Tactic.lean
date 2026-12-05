@@ -12,6 +12,7 @@ import Crush.Solver.Process
 import Crush.Solver.KernelCheck
 import Crush.Solver.Reconstruct
 import Crush.Solver.Alethe
+import Crush.Solver.CPC
 import Crush.SMT.Check
 import Crush.SMT.Print
 import Crush.SMT.Result
@@ -112,7 +113,7 @@ private def irreducibleTypeDefs (e : Expr) : MetaM (Array Name) := do
 /-- Translate all facts into assertion commands, each `:named` for unsat-core
 provenance, prepended by the declarations they induce. Returns the full script
 (minus `check-sat`) and the final `TranslateState` (for provenance lookup). -/
-def buildScript (cfg : Config) (facts : Array Fact)
+partial def buildScript (cfg : Config) (facts : Array Fact)
     (levelParams : Option (List Name) := none) :
     MetaM (Array SMT.Command × TranslateState) := do
   let facts ← resolveFactUniverses facts
@@ -151,6 +152,13 @@ def buildScript (cfg : Config) (facts : Array Fact)
           | _ => none
       | _ => none
     let fact? : Option FactSource := factId?.bind fun id => st.facts[id]?
+    -- An automatically added fact that the encoding cannot type consistently is
+    -- dropped, as an untranslatable premise is; a requested fact is an error.
+    if let some source := fact? then
+      if facts.any (fun f => f.optional && f.descr == source.descr) then
+        trace[crush] "dropping {source.descr}: {err.message}"
+        return ← buildScript cfg (facts.filter (fun f => !(f.optional && f.descr == source.descr)))
+          levelParams
     let source ←
       match fact? with
       | some fact =>
@@ -313,7 +321,7 @@ private structure ReplayCertificateStats where
 
 private inductive ProofReplayAttempt where
   | success (certificate : ReplayCertificateStats)
-  | declined (failure : Option Alethe.ReplayFailure)
+  | declined (failure : Option Replay.ReplayFailure)
 
 private structure RunProfileContext where
   decl : String
@@ -360,16 +368,27 @@ private def replayProfileMetrics (cfg : Config) (certificate : ReplayCertificate
     #[]
 
 private def replayDeclineLabel (cfg : Config) (proofSexps : Array SMT.Sexp)
-    (failure? : Option Alethe.ReplayFailure) : String :=
+    (failure? : Option Replay.ReplayFailure) : String :=
   if cfg.reconstruct == .core then
     "not-attempted"
   else
     match failure? with
     | some failure => failure.kind.label
     | none =>
-      if Alethe.proofError? proofSexps |>.isSome then "certificate-error"
+      if Replay.proofError? proofSexps |>.isSome then "certificate-error"
       else if proofSexps.isEmpty then "no-certificate"
       else "malformed-certificate"
+
+/-- The replay gap a fallback covered, for the profile record: rule and reason, without
+the certificate term. -/
+private def replayGapNote (failure? : Option Replay.ReplayFailure) : String :=
+  match failure? with
+  | none => ""
+  | some failure =>
+    let rule := match failure.rule with
+      | some rule => s!" rule `{rule}`:"
+      | none => ""
+    s!"; replay gap:{rule} {failure.detail.take 160}"
 
 /-- Try to close `goal` by replaying the solver's proof certificate
 (`Crush/Solver/Alethe/Replay.lean`).
@@ -386,7 +405,15 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
     (snapshot? : Option KernelCheckSnapshot := none) : TacticM ProofReplayAttempt := do
   if cfg.reconstruct == .core then return .declined none
   if proofSexps.isEmpty then return .declined none
-  let some proof := Alethe.parseProofSexps proofSexps | return .declined none
+  let format := cfg.reconstruct.format
+  let proof ← match format with
+    | .alethe =>
+      let some proof := Alethe.parseProofSexps proofSexps | return .declined none
+      pure proof
+    | .cpc =>
+      match CPC.parseProofSexps proofSexps with
+      | .error detail => return .declined (some { kind := .malformedCertificate, detail })
+      | .ok proof => pure (CPC.withFactAliases proof st.commands)
   let certificate : ReplayCertificateStats :=
     if cfg.profile && cfg.profileMachine then
       let (assumes, steps, anchors) := proof.stats
@@ -395,7 +422,7 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
       { commands := 0, assumes := 0, steps := 0, anchors := 0 }
   if ← isTracingEnabledFor `crush.result then
     let features := proof.features
-    trace[crush.result] "alethe certificate features: operators={features.operators}, \
+    trace[crush.result] "{format} certificate features: operators={features.operators}, \
       indexed={features.indexedOperators}, sorts={features.sorts}, rules={features.rules}"
   goal.withContext do
     let saved ← saveState
@@ -403,16 +430,16 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
     -- `byContradiction` gives us `¬G` as a hypothesis and `False` as the goal.
     let goalType ← instantiateMVars (← goal.getType)
     let negGoal ← mkAppM ``Not #[goalType]
-    let decline (failure : Alethe.ReplayFailure) : TacticM ProofReplayAttempt := do
-      trace[crush.result] "alethe replay: declined ({failure.toMessageData})"
+    let decline (failure : Replay.ReplayFailure) : TacticM ProofReplayAttempt := do
+      trace[crush.result] "{format} replay: declined ({failure.toMessageData})"
       restoreState saved
       return .declined (some failure)
     -- With a fallback after replay, replay and the kernel check of its proof together get
-    -- half of the heartbeats left.
+    -- three quarters of the heartbeats left.
     let budgeted (action : TacticM ProofReplayAttempt) :=
-      if cfg.reconstruct == .alethe then action else withHalfHeartbeats action
+      if !cfg.reconstructFallback then action else withReplayHeartbeats action
     budgeted do
-    let replayed : Except Alethe.ReplayFailure Expr ← tryCatchRuntimeEx (do
+    let replayed : Except Replay.ReplayFailure Expr ← tryCatchRuntimeEx (do
       withLocalDeclD `hneg negGoal fun hneg => do
         -- Map each `crush_fact_<n>` assumption to a Lean proof: a real hypothesis for an
         -- asserted fact, and the freshly-introduced `¬G` for the negated goal.
@@ -426,14 +453,14 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
             let proof := src.negationTransform.map (fun transform => mkApp transform hneg)
               |>.getD hneg
             facts := facts.insert name proof
-        match ← Alethe.replay proof proofSexps facts st.nameToExpr st.encodingEvidence with
+        match ← Replay.replay proof proofSexps facts st.nameToExpr st.encodingEvidence format with
         | .ok falseProof => return .ok (← mkLambdaFVars #[hneg] falseProof)
         | .error failure => return .error failure
     ) fun e => do
       let detail ← (← addMessageContext e.toMessageData).toString
       pure (.error {
         kind := .replayException
-        detail } : Except Alethe.ReplayFailure Expr)
+        detail } : Except Replay.ReplayFailure Expr)
     match replayed with
     | .error failure => decline failure
     | .ok lam =>
@@ -447,6 +474,18 @@ def tryProofReplay (goal : MVarId) (cfg : Config) (st : TranslateState)
         let kind := if e.isRuntime then .replayException else .kernelReject
         let detail ← (← addMessageContext e.toMessageData).toString
         decline { kind, detail := s!"final validation: {detail}" }
+
+/-- Whether a fact multiplies, divides or reduces two non-literal integers. -/
+private def hasNonlinearArith (facts : Array Fact) : MetaM Bool := do
+  let literal (e : Expr) : Bool :=
+    e.nat?.isSome || e.int?.isSome || e.isAppOfArity ``OfNat.ofNat 3
+  let nonlinear (e : Expr) : Bool :=
+    (e.isAppOfArity ``HMul.hMul 6 || e.isAppOfArity ``HDiv.hDiv 6 ||
+      e.isAppOfArity ``HMod.hMod 6) &&
+    !literal e.appFn!.appArg!.consumeMData && !literal e.appArg!.consumeMData
+  for fact in facts do
+    if ((← instantiateMVars fact.prop).find? nonlinear).isSome then return true
+  return false
 
 /-- Close a goal that is already one of the selected facts.
 
@@ -557,10 +596,13 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   let snapshot := snapshot.withConfig cfg
   if cfg.trust == .reconstruct && cfg.backend != .none then
     checkReconstructionGoalAxioms (← goal.getType)
-  let forceAlethe := cfg.trust != .trust && cfg.reconstruct == .alethe
+  -- Without fallback, a certificate must be replayed: skip early closure so replay is tested.
+  let forceReplay := cfg.trust != .trust && cfg.reconstruct != .core &&
+    !cfg.reconstructFallback
   -- `crush.reconstruct` is not consulted under trust, and backend `none` runs no solver.
-  if forceAlethe && cfg.backend != .cvc5 && cfg.backend != .none then
-    throwError "crush: `crush.reconstruct alethe` requires the cvc5 backend, but \
+  if cfg.trust != .trust && (cfg.reconstruct == .alethe || cfg.reconstruct == .cpc) &&
+      cfg.backend != .cvc5 && cfg.backend != .none then
+    throwError "crush: `crush.reconstruct {cfg.reconstruct}` requires the cvc5 backend, but \
                 `crush.backend` is `{cfg.backend}`"
   -- Native mode requires cvc5 for execution; other solvers use defunctionalization.
   -- Backend none may still emit a native script.
@@ -582,7 +624,9 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   trace[crush] "selected {collected.selectedPremises} library premise(s)"
   -- `backend = none` is an emission/debugging mode, so it must still produce the script
   -- even when Lean can close the goal without consulting a solver.
-  if cfg.backend != .none && !forceAlethe then
+  -- Automatic facts serve the SMT query; the pre-SMT passes keep to requested ones.
+  let requestedFacts := collected.facts.filter (!·.optional)
+  if cfg.backend != .none && !forceReplay then
     if ← closeFromSelectedFacts snapshot goal collected.facts then
       trace[crush.result] "goal is one of the selected facts; skipped SMT"
       reportRunProfile cfg prof profileContext? "selected-fact" "not-attempted"
@@ -594,7 +638,7 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
     let preStart ← IO.getNumHeartbeats
     let closed ← prof.time "pre-reconstruct" <| tryCatchRuntimeEx
       (withHeartbeatLimit preLimit <|
-        tryPreReconstruct goal collected.facts (selectedRuleSearch := cfg.preRuleSearch)
+        tryPreReconstruct goal requestedFacts (selectedRuleSearch := cfg.preRuleSearch)
           (snapshot? := some snapshot))
       fun e => do
         trace[crush.reconstruct] "pre-SMT reconstruction declined: {e.toMessageData}"
@@ -609,6 +653,31 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
       reportRunProfile cfg prof profileContext? "pre-reconstructed" "not-attempted"
         "closed before SMT translation"
       return some (closedByKernel "pre-SMT reconstruction")
+  -- Probe: translate once to learn which constants stay uninterpreted, then add their
+  -- equations (`automaticEquationFacts`). A head with a lowering or handler never
+  -- appears, so only meaning the solver would otherwise lack is added.
+  let collected ←
+    if cfg.autoUnfold && !hints.only && cfg.backend != .none then do
+      -- The added facts are optional: an error or a runtime limit here leaves them out.
+      let saved ← saveState
+      let automatic? ← tryCatchRuntimeEx (do
+          let (_, probeSt) ← prof.time "probe"
+            (buildScript cfg collected.facts (levelParams := some (← callerLevelParams goal)))
+          let heads := probeSt.uninterpretedHeads.toArray
+          if heads.isEmpty then return none
+          return some (← automaticEquationFacts heads collected.facts hints.excludedConstants))
+        fun e => do
+          trace[crush] "automatic equations skipped: {e.toMessageData}"
+          saved.restore
+          return none
+      match automatic? with
+      | none => pure collected
+      | some (autoFacts, rewrites) =>
+        let (goalFacts, others) := collected.facts.partition (·.negated)
+        pure { collected with
+          facts := others ++ autoFacts ++ goalFacts
+          rewriteLemmas := collected.rewriteLemmas ++ rewrites }
+    else pure collected
   let normalized ←
     prof.time "normalize"
       (normalizeFacts collected.facts collected.rewriteLemmas hints.excludedConstants)
@@ -637,7 +706,9 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   let instantiated ←
     prof.time "instantiate"
       (instantiateGroundFacts cfg facts (hints.excludedConstants.toArray))
-  let fullFacts := instantiated.facts
+  -- Deferred (library) facts, with their instances, wait for a last query.
+  let deferredFacts := instantiated.facts.filter (·.deferred)
+  let fullFacts := instantiated.facts.filter (!·.deferred)
   trace[crush.inst] "generated {instantiated.generated} ground instance(s); \
                      exhausted: {instantiated.exhausted}"
   if instantiated.exhausted then
@@ -648,13 +719,22 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   -- Try the soundly weakened ground-only query first. `unsat` is conclusive;
   -- every other verdict retries with the complete quantified fact set.
   let reducedFacts :=
-    if cfg.backend == .none then none else instantiated.groundFacts
+    if cfg.backend == .none then none
+    else instantiated.groundFacts.map (·.filter (!·.deferred))
   let firstFacts := reducedFacts.getD fullFacts
+  let staged := reducedFacts.isSome
   let levelParams ← callerLevelParams goal
   let (firstScript, firstSt) ←
     prof.time "translate" (buildScript cfg firstFacts (levelParams := some levelParams))
   let mut script := firstScript
   let mut st := firstSt
+  -- The facts and configuration behind `script`, to re-translate its core.
+  let mut scriptFacts := firstFacts
+  let mut scriptCfg := cfg
+  -- Proof production slows cvc5 several-fold, so solving queries ask for a verdict and a
+  -- core only; the certificate is requested afterwards for the core (see below).
+  let certify := cfg.trust != .trust && cfg.backend == .cvc5 && cfg.reconstruct != .core
+  let solving (c : Config) : Config := { c with solveOnly := certify }
   if cfg.traceScript then
     logInfo m!"crush SMT script:{indentD (scriptToString script)}"
   trace[crush.script] "{scriptToString script}"
@@ -670,14 +750,40 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   -- weakened query gets at most half of it, so a stall there leaves the fallback time.
   -- Whole seconds, as z3's `-T` takes them.
   let budget ← Solver.QueryBudget.start cfg
+  -- With nonlinear arithmetic, first try it uninterpreted: a sound weakening that often
+  -- matches the terms where the nonlinear engine diverges. It gets a third of the time.
+  let mut nonlinearResult? := none
+  if ← hasNonlinearArith fullFacts then
+    let cfgNL := { cfg with abstractNonlinear := true }
+    let (nlScript, nlSt) ← prof.time "translate-nonlinear"
+      (buildScript cfgNL fullFacts (levelParams := some levelParams))
+    let nlResult ← prof.time "solve-nonlinear"
+      (Solver.runQuery (solving cfgNL) nlScript (some budget)
+        (limitMs? := some (max 1 (cfg.timeout / 3) * 1000)) (getModel := false))
+    if let .unsat .. := nlResult then
+      trace[crush.result] "the query with nonlinear arithmetic uninterpreted is unsatisfiable"
+      script := nlScript
+      st := nlSt
+      scriptFacts := fullFacts
+      scriptCfg := cfgNL
+      nonlinearResult? := some nlResult
+  -- With library facts pending, the other queries leave two fifths of the time for them.
+  let reserveMs := if deferredFacts.isEmpty then 0 else cfg.timeout * 1000 * 2 / 5
+  let mainMs := cfg.timeout * 1000 - reserveMs
+  -- Without instances the weakened query only drops facts: it is quick or it fails.
+  let weakenedShare := if instantiated.generated == 0 then 5 else 2
   let firstLimit :=
-    if reducedFacts.isSome then some (max 1 (cfg.timeout / 2) * 1000) else none
+    if staged then some (max 1000 (mainMs / weakenedShare))
+    else if reserveMs > 0 then some (max 1000 mainMs) else none
   -- A model of the weakened query is never reported, so it needs only a verdict.
-  let firstResult ← prof.time "solve"
-    (Solver.runQuery cfg script (some budget) (limitMs? := firstLimit)
-      (getModel := reducedFacts.isNone))
+  let solveFirst : TacticM Solver.Result := prof.time "solve" <|
+    Solver.runQuery (solving cfg) script (some budget) (limitMs? := firstLimit)
+      (getModel := !staged)
+  let firstResult ← match nonlinearResult? with
+    | some result => pure result
+    | none => solveFirst
   let mut result := firstResult
-  if reducedFacts.isSome then
+  if staged && nonlinearResult?.isNone then
     match result with
     | .unsat .. =>
       trace[crush.result] "ground-instance query was unsatisfiable; skipped quantified fallback"
@@ -699,14 +805,32 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
             (buildScript cfg fullFacts (levelParams := some levelParams))
         script := fallbackScript
         st := fallbackSt
+        scriptFacts := fullFacts
         if cfg.traceScript then
           logInfo m!"crush SMT fallback script:{indentD (scriptToString script)}"
         trace[crush.script] "{scriptToString script}"
         Solver.maybeSave cfg script
+        let fallbackLimit := (← budget.solverMsLeft).map fun left => max 1000 (left - reserveMs)
         let fallbackResult ←
           prof.time "solve-fallback"
-            (Solver.runQuery cfg script (some budget))
+            (Solver.runQuery (solving cfg) script (some budget)
+              (limitMs? := if reserveMs > 0 then fallbackLimit else none))
         result := fallbackResult
+  -- Library facts last, with the remaining time; only an `unsat` replaces the result.
+  if !deferredFacts.isEmpty && !(result matches .unsat ..) then
+    let msLeft? ← budget.solverMsLeft
+    if msLeft?.all (· ≥ fallbackFloorMs) then
+      trace[crush.result] "retrying with {deferredFacts.size} automatic equation(s)"
+      let (libraryScript, librarySt) ← prof.time "translate-library"
+        (buildScript cfg (fullFacts ++ deferredFacts) (levelParams := some levelParams))
+      Solver.maybeSave cfg libraryScript
+      let libraryResult ← prof.time "solve-library"
+        (Solver.runQuery (solving cfg) libraryScript (some budget))
+      if libraryResult matches .unsat .. then
+        script := libraryScript
+        st := librarySt
+        scriptFacts := fullFacts ++ deferredFacts
+        result := libraryResult
   match result with
   | .unsat coreSexp proofSexps complete =>
     -- Without a core (not requested, unsupported, or cut off by the deadline),
@@ -726,6 +850,37 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
         "solver returned unsat; closed under the trust policy"
       return some closedByTrust
     | .reconstruct | .reconstructOrTrust =>
+      -- Certify the core: re-translate the core facts and the negated goal, and ask for
+      -- a certificate of that smaller query. Without one, replay declines and the core
+      -- of the solving query still guides reconstruction.
+      -- `coreUnproved`: the query on the core did not return `unsat`, so it has no certificate.
+      let (certSt, coreIds, proofSexps, complete, certScript, coreUnproved) ← do
+        if !certify || coreSexp.isNone then
+          pure (st, coreIds, proofSexps, complete, script, false)
+        else
+          let coreDescrs : Std.HashSet String := coreIds.foldl (init := {}) fun acc id =>
+            match st.facts[id]? with
+            | some src => acc.insert src.descr
+            | none => acc
+          let coreFacts := scriptFacts.filter fun f => f.negated || coreDescrs.contains f.descr
+          -- A solver call of its own, with a fresh `crush.timeout`: a certificate cut off
+          -- by the solving queries' deadline cannot be replayed.
+          do
+            let (coreScript, coreSt) ← prof.time "translate-certificate"
+              (buildScript scriptCfg coreFacts (levelParams := some levelParams))
+            Solver.maybeSave cfg coreScript
+            match ← prof.time "solve-certificate"
+                (Solver.runQuery scriptCfg coreScript none (getModel := false)) with
+            | .unsat certCore certProof certComplete =>
+              trace[crush.result] "certified the core of {coreFacts.size} fact(s)"
+              let certIds :=
+                if certCore.isSome then unsatCoreFactIds certCore else coreSt.facts.map (·.id)
+              pure (coreSt, certIds, certProof, certComplete, coreScript, false)
+            | _ =>
+              trace[crush.result] "the core query did not return `unsat`; no certificate"
+              pure (st, coreIds, #[], false, script, true)
+      st := certSt
+      script := certScript
       let coreProofs := coreHypotheses st coreIds
       let mut reconstructionProofs := coreProofs
       for (proof, _) in reconstructionHints do
@@ -736,57 +891,63 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
       let replayAttempt ← prof.time "replay" (tryProofReplay goal cfg st proofSexps (snapshot? := some snapshot))
       if let .success certificate := replayAttempt then
         trace[crush.result] "proof replay succeeded; no axiom used"
-        reportRunProfile cfg prof profileContext? "alethe-reconstructed" "success"
-          "Alethe certificate replay succeeded"
+        reportRunProfile cfg prof profileContext? s!"{cfg.reconstruct.format}-reconstructed" "success"
+          s!"{cfg.reconstruct.format.displayName} certificate replay succeeded"
           (replayProfileMetrics cfg certificate proofSexps)
-        return some (closedByKernel "Alethe replay")
+        return some (closedByKernel s!"{cfg.reconstruct.format.displayName} replay")
       let replayFailure? :=
         match replayAttempt with
         | .success _ => none
         | .declined failure => failure
       let replayLabel := replayDeclineLabel cfg proofSexps replayFailure?
-      -- Forced Alethe mode forbids fallback so another finisher cannot mask replay failure.
-      if cfg.reconstruct == .alethe then
-        if let some reason := Alethe.proofError? proofSexps then
-          reportRunProfile cfg prof profileContext? "reconstruction-failed"
-            replayLabel reason
-          throwError m!"crush: cvc5 did not emit an Alethe certificate: {reason}. \
-                        Set `crush.reconstruct` to \"auto\" to use core-directed \
-                        reconstruction instead."
-        else if proofSexps.isEmpty && !complete then
-          reportRunProfile cfg prof profileContext? "reconstruction-failed"
-            replayLabel "the deadline cut off the Alethe certificate"
-          throwError "crush: cvc5 reported `unsat`, but the call's deadline passed while \
-                      it was printing the Alethe certificate. Increase `crush.timeout`, \
-                      or set `crush.reconstruct` to \"auto\" to use core-directed \
-                      reconstruction instead."
-        else if proofSexps.isEmpty then
-          reportRunProfile cfg prof profileContext? "reconstruction-failed"
-            replayLabel "cvc5 returned no Alethe certificate"
-          throwError "crush: cvc5 did not return an Alethe certificate. Set \
-                      `crush.reconstruct` to \"auto\" to use core-directed \
-                      reconstruction instead."
-        else if let some failure := replayFailure? then
-          reportRunProfile cfg prof profileContext? "reconstruction-failed"
-            replayLabel failure.detail
-          throwError m!"crush: Alethe replay failed with {failure.toMessageData}. \
-                        Set `crush.reconstruct` to \"auto\" to fall back to the \
-                        core-directed finishers."
-        else
-          reportRunProfile cfg prof profileContext? "reconstruction-failed"
-            replayLabel "the Alethe certificate could not be parsed"
-          throwError m!"crush: `crush.reconstruct alethe` is set and the solver's Alethe \
-                        certificate could not be replayed. Set `crush.reconstruct` to \
-                        \"auto\" to fall back to the core-directed finishers, or enable \
-                        `trace.crush.result` to see which step declined."
+      -- Without fallback, another finisher must not mask a replay failure.
+      if cfg.reconstruct != .core && !cfg.reconstructFallback then
+        let name := cfg.reconstruct.format.displayName
+        let article := if cfg.reconstruct.format == .alethe then "an" else "a"
+        let detail : MessageData :=
+          if let some reason := Replay.proofError? proofSexps then
+            m!"cvc5 did not emit {article} {name} certificate: {reason}"
+          else if coreUnproved then
+            m!"the query on the unsat core did not return `unsat`, so cvc5 gave no {name} \
+              certificate"
+          else if proofSexps.isEmpty && !complete then
+            m!"cvc5 reported `unsat`, but the call's deadline passed while it was printing \
+              the {name} certificate; increase `crush.timeout`"
+          else if proofSexps.isEmpty then
+            m!"cvc5 did not return {article} {name} certificate"
+          else if let some failure := replayFailure? then
+            m!"{name} replay failed with {failure.toMessageData}"
+          else
+            m!"the {name} certificate could not be parsed"
+        reportRunProfile cfg prof profileContext? "reconstruction-failed"
+          replayLabel (← detail.toString)
+        throwError m!"crush: {detail}. Set `crush.reconstruct.fallback` to true \
+          to try checked core-guided reconstruction."
       let ok ←
         prof.time "reconstruct"
           (tryReconstruct goal reconstructionProofs (← finisherTactics)
             reconstructionFinisher? (snapshot? := some snapshot))
+      -- `auto` ends with Alethe: cvc5 prints one format per run, so ask again for the same
+      -- query. Its replay gets the remaining heartbeats, as nothing checked follows it.
+      if !ok && cfg.reconstruct == .auto && cfg.backend == .cvc5 then
+        do
+          let aletheCfg := { cfg with reconstruct := .alethe, reconstructFallback := false }
+          -- Like the CPC certificate, a solver call of its own on the core query.
+          let aletheResult ← prof.time "solve-alethe"
+            (Solver.runQuery aletheCfg script none)
+          if let .unsat _ aletheSexps _ := aletheResult then
+            let attempt ← prof.time "replay-alethe"
+              (tryProofReplay goal aletheCfg st aletheSexps (snapshot? := some snapshot))
+            if let .success certificate := attempt then
+              trace[crush.result] "Alethe replay succeeded after CPC and core reconstruction"
+              reportRunProfile cfg prof profileContext? "alethe-reconstructed" replayLabel
+                "Alethe certificate replay succeeded after CPC and core reconstruction"
+                (replayProfileMetrics cfg certificate aletheSexps)
+              return some (closedByKernel "Alethe replay")
       if ok then
         trace[crush.result] "reconstruction succeeded; no axiom used"
         reportRunProfile cfg prof profileContext? "core-reconstructed" replayLabel
-          "core-directed reconstruction succeeded"
+          ("core-directed reconstruction succeeded" ++ replayGapNote replayFailure?)
         return some (closedByKernel "core reconstruction")
       else if cfg.trust == .reconstructOrTrust then
         if let some diagnostic ← snapshot.axiomFailure? then
@@ -816,7 +977,8 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
         let details ← reconstructionFailureDetails
           goal st coreIds reconstructionProofs reconstructionHints
         reportRunProfile cfg prof profileContext? "reconstruction-failed" replayLabel
-          "core-directed reconstruction did not close the goal"
+          ("core-directed reconstruction did not close the goal" ++
+            replayGapNote replayFailure?)
         throwError m!"crush: solver reported `unsat`, but reconstruction failed — no \
                       finishing tactic could replay it from the core \
                       ({coreDescriptions st coreIds}).\n{details}\n\
@@ -900,12 +1062,25 @@ def warnExcludedUses (proof : Expr) (excluded : Array ExcludedHint) (closedBy : 
       logWarning m!"crush: the proof uses `{name}`, which the hint list excludes{source}.\
         \n  closed by: {closedBy}\n  {← describeExcludedConstant name}"
 
+/-- An equation between functions holds when they agree at every argument. The solver then
+refutes an equation between applications; for one between function values it would have
+to instantiate an extensionality axiom. Only a type that reads as an arrow is opened. -/
+private partial def openFunctionEquation (goal : MVarId) : MetaM MVarId := goal.withContext do
+  let some (type, _, _) := (← whnfR (← instantiateMVars (← goal.getType))).eq? | return goal
+  unless (← whnfR type).isArrow do return goal
+  let some [pointwise] ← observing? (goal.apply (← mkConstWithFreshMVarLevels ``funext))
+    | return goal
+  let (_, opened) ← pointwise.intro1
+  openFunctionEquation opened
+
 /-- The core driver, given a resolved goal, config, and collected hints. -/
 def runCrush (goal : MVarId) (cfg : Config) (hints : Hints := {})
     (reconstructionHints : Array (Expr × String) := #[])
     (reconstructionFinisher? : Option (TSyntax `tactic) := none)
     (snapshot? : Option KernelCheckSnapshot := none) : TacticM Unit := do
   let snapshot ← snapshot?.getDM KernelCheckSnapshot.capture
+  -- Backend `none` leaves the goal open, so it keeps the goal as written.
+  let goal ← if cfg.backend == .none then pure goal else openFunctionEquation goal
   let some closedBy ← runCrushCore goal cfg hints reconstructionHints
       reconstructionFinisher? snapshot | return
   unless hints.excluded.isEmpty do

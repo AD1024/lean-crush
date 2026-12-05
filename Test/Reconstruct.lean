@@ -141,11 +141,12 @@ theorem pre_smt_list_witness {α : Type} (value : α) :
 #print axioms pre_smt_list_witness
 
 -- Out of `crush.preReconstruct.heartbeats`, the pass declines, and the goal goes to the
--- solver, which finds a model.
-/-- error: crush: could not prove the goal — the solver found a model: -/
-#guard_msgs(error, substring := true) in
+-- solver, which proves it with `firstIs`'s equations.
+/-- [crush.reconstruct] pre-SMT reconstruction reached its heartbeat limit -/
+#guard_msgs(trace, substring := true) in
 set_option crush.trust "trust" in
 set_option crush.preReconstruct.heartbeats 1 in
+set_option trace.crush.reconstruct true in
 example {α : Type} (value : α) : ∃ values : List α, firstIs value values := by
   crush
 
@@ -356,7 +357,7 @@ theorem higher_order (g : (Int → Int) → Int) (h : ∀ (f : Int → Int), g f
 
 theorem funext_arity3 (f g : Int → Int → Int → Int)
     (h : ∀ x y z, f x y z = g x y z) : f = g := by crush
-/-- info: 'funext_arity3' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'funext_arity3' depends on axioms: [Quot.sound] -/
 #guard_msgs in
 #print axioms funext_arity3
 

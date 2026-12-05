@@ -41,8 +41,10 @@ inductive Result where
 structure SolverRequest where
   /-- `:produce-unsat-cores` and `(get-unsat-core)`. -/
   cores : Bool := false
-  /-- `:produce-proofs` and `(get-proof)`; for cvc5 also the Alethe proof flags. -/
+  /-- `:produce-proofs` and `(get-proof)`; for cvc5 also the proof format flags. -/
   proofs : Bool := false
+  /-- The certificate format cvc5 prints when `proofs` is set. -/
+  format : ReplayFormat := .alethe
   deriving BEq, Repr, Inhabited
 
 /-- Static description of how to launch a backend. -/
@@ -58,6 +60,14 @@ structure BackendSpec where
   unsatCores : Bool := true
   /-- Whether `:produce-proofs` and `(get-proof)` are supported. -/
   proofs : Bool := true
+
+/-- cvc5's proof flags for a certificate format. Expanded rewrite steps improve checked
+replay coverage. CPC conclusions must be explicit; repeated terms stay shared, which keeps
+the certificate's text small. -/
+def proofFormatFlags : ReplayFormat → Array String
+  | .alethe => #["--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite"]
+  | .cpc => #["--proof-format-mode=cpc", "--proof-granularity=dsl-rewrite",
+      "--proof-print-conclusion"]
 
 def backendSpec (b : Backend) : Option BackendSpec :=
   match b with
@@ -78,9 +88,7 @@ def backendSpec (b : Backend) : Option BackendSpec :=
         limit.toArray.map (fun ms => s!"--tlimit={max 1 ms}")
           ++ #["--produce-models", "--enum-inst"]
           ++ (if request.cores then #["--produce-unsat-cores"] else #[])
-          ++ (if request.proofs then
-                #["--proof-format-mode=alethe", "--proof-granularity=dsl-rewrite"]
-              else #[])
+          ++ (if request.proofs then proofFormatFlags request.format else #[])
       logic := id }
   | .bitwuzla => some {
       exe := "bitwuzla"
@@ -92,6 +100,7 @@ def backendSpec (b : Backend) : Option BackendSpec :=
       unsatCores := false
       proofs := false }
   | .none => none
+
 
 /-- Locate an executable the way process launch does: a name containing a path separator
 is taken as a path, a bare name is searched on `PATH`. -/
@@ -169,8 +178,10 @@ Both also require the backend to support the feature. -/
 def SolverRequest.ofConfig (cfg : Config) (traceResult : Bool) : SolverRequest :=
   let spec? := backendSpec cfg.backend
   { cores := spec?.any (·.unsatCores) && (cfg.trust != .trust || traceResult)
-    proofs := spec?.any (·.proofs) && cfg.trust != .trust && cfg.backend == .cvc5
-      && cfg.reconstruct != .core }
+    proofs := !cfg.solveOnly && spec?.any (·.proofs) && cfg.trust != .trust && cfg.backend == .cvc5
+      && cfg.reconstruct != .core
+    format := if cfg.trust != .trust && cfg.backend == .cvc5 && cfg.reconstruct != .core
+      then cfg.reconstruct.format else .alethe }
 
 /-- The request for `cfg` under the current options. -/
 def SolverRequest.current (cfg : Config) : CoreM SolverRequest := do

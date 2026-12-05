@@ -30,11 +30,13 @@ example (x : Int) (h : x > 0) : x ≥ 0 := by
   have : F Nat := []
   omega
 
+-- `Fin n` depends on the variable `n`, so the premise is unsupported. (A closed
+-- instance such as `Fin 5` is translated as an opaque sort of its own.)
 set_option crush.backend "none" in
 /-- warning: crush: skipping unsupported premise let k: -/
 #guard_msgs(warning, drop info, substring := true) in
-example (x : Int) (h : x > 0) : x ≥ 0 := by
-  let k : Fin 5 := 3
+example (n : Nat) (hn : 0 < n) (x : Int) (h : x > 0) : x ≥ 0 := by
+  let k : Fin n := ⟨0, hn⟩
   crush
   omega
 
@@ -47,8 +49,9 @@ example (pts : List Pt) (h : 0 < pts.length) (q : Pt → Prop)
   crush
 
 run_meta do
-  let goalType ← withLocalDeclD `x (mkApp (mkConst ``Fin) (mkNatLit 3)) fun x => do
-    mkAppM ``Exists #[← mkLambdaFVars #[x] (← mkEq x x)]
+  let goalType ← withLocalDeclD `n (mkConst ``Nat) fun n =>
+    withLocalDeclD `x (mkApp (mkConst ``Fin) n) fun x => do
+      mkAppM ``Exists #[← mkLambdaFVars #[x] (← mkEq x x)]
   let negative : Fact := {
     prop := mkNot goalType
     proof := none

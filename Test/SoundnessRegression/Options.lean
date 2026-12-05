@@ -22,7 +22,7 @@ example : True := by crush
 set_option crush.backend "CVC5" in
 example : True := by crush
 
-/-- error: crush: invalid value 'alethee' for option 'crush.reconstruct'; expected auto, alethe, or core -/
+/-- error: crush: invalid value 'alethee' for option 'crush.reconstruct'; expected auto, alethe, cpc, or core -/
 #guard_msgs in
 set_option crush.reconstruct "alethee" in
 example : True := by crush

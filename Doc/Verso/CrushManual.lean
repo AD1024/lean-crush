@@ -6,7 +6,6 @@ import CrushManual.UsingCrush
 import CrushManual.Configuration
 import CrushManual.Extending
 import CrushManual.Troubleshooting
-import CrushManual.Benchmarks
 
 open Verso.Genre Manual
 
@@ -25,8 +24,7 @@ construct a checked Lean proof or use an explicit solver-trust policy.
 
 Start with {ref "getting-started"}[Getting Started], then
 {ref "using-crush"}[Using the Tactic]. The overview describes the pipeline;
-the remaining chapters are references for options, extensions, diagnostics,
-and recorded benchmark results.
+the remaining chapters are references for options, extensions, and diagnostics.
 
 {include 0 CrushManual.Overview}
 
@@ -39,5 +37,3 @@ and recorded benchmark results.
 {include 0 CrushManual.Extending}
 
 {include 0 CrushManual.Troubleshooting}
-
-{include 0 CrushManual.Benchmarks}

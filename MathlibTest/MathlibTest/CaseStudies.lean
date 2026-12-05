@@ -247,9 +247,8 @@ example (a : Int) : 0 ≤ |a| := by crush
 #guard_msgs(error, substring := true) in
 example (s : Finset Int) : s.card = 0 ↔ s = ∅ := by crush
 
--- `List.length_eq_zero_iff`.
-/-- error: crush: could not prove the goal -/
-#guard_msgs(error, substring := true) in
+-- `List.length_eq_zero_iff`: no longer a gap. The checked pre-SMT pass splits `l` and
+-- closes both cases.
 example (l : List Int) : l.length = 0 ↔ l = [] := by crush
 
 -- The bundled `Monotone` predicate. Its unbundled form *does* work — see

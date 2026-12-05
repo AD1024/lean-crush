@@ -17,9 +17,50 @@ inductive Sexp where
   | atom : String → Sexp
   | str  : String → Sexp
   | list : Array Sexp → Sexp
-  deriving Inhabited, Repr, BEq
+  deriving Inhabited, Repr
 
 namespace Sexp
+
+/-! A parsed certificate can share subterms: the CPC parser substitutes each `define`
+by reference, so a term's tree can be exponentially larger than its graph. Equality
+compares pointers first, hashing reads a bounded prefix, and rendering is bounded, so
+none of them walks the tree. -/
+
+private unsafe def beqUnsafe (a b : Sexp) : Bool :=
+  ptrEq a b ||
+    match a, b with
+    | .atom x, .atom y => x == y
+    | .str x, .str y => x == y
+    | .list xs, .list ys => xs.size == ys.size && Id.run do
+      for h : i in [0:xs.size] do
+        unless beqUnsafe xs[i] ys[i]! do return false
+      return true
+    | _, _ => false
+
+/-- Structural equality, short-circuiting on shared subterms. -/
+@[implemented_by beqUnsafe]
+protected opaque beq : Sexp → Sexp → Bool
+
+instance : BEq Sexp := ⟨Sexp.beq⟩
+
+/-- Hash of at most `budget` nodes in preorder, with the nodes left. -/
+private partial def hashPrefix (budget : Nat) : Sexp → UInt64 × Nat
+  | .atom s => (mixHash 1 (Hashable.hash s), budget - 1)
+  | .str s => (mixHash 2 (Hashable.hash s), budget - 1)
+  | .list xs => Id.run do
+    let mut h := mixHash 3 (Hashable.hash xs.size)
+    let mut left := budget - 1
+    for x in xs do
+      if left == 0 then break
+      let (hx, rest) := hashPrefix left x
+      h := mixHash h hx
+      left := rest
+    return (h, left)
+
+/-- Hash of the first 64 nodes: equal terms hash equally, at a bounded cost. -/
+protected def hash (e : Sexp) : UInt64 := (hashPrefix 64 e).1
+
+instance : Hashable Sexp := ⟨Sexp.hash⟩
 
 -- The list helper exposes structural descent through nested arrays.
 mutual
@@ -39,6 +80,26 @@ mutual
 end
 
 instance : ToString Sexp := ⟨toString⟩
+
+/-- Render at most about `limit` characters, ending in `…` when cut. -/
+partial def toStringBounded (e : Sexp) (limit : Nat := 2000) : String :=
+  let rec go (e : Sexp) (out : String) : String :=
+    if out.length ≥ limit then out else
+    match e with
+    | .atom s => out ++ s
+    | .str s => out ++ "\"" ++ s.replace "\"" "\"\"" ++ "\""
+    | .list xs => Id.run do
+      let mut out := out ++ "("
+      for h : i in [0:xs.size] do
+        if out.length ≥ limit then return out
+        if i > 0 then out := out ++ " "
+        out := go xs[i] out
+      return out ++ ")"
+  let out := go e ""
+  if out.length ≥ limit then out ++ " …" else out
+
+/-- Messages and traces show a bounded rendering. -/
+instance (priority := high) : Lean.ToMessageData Sexp := ⟨fun e => .ofFormat e.toStringBounded⟩
 
 /-- The atom string, if this is an atom (not a list or string literal). -/
 def atom? : Sexp → Option String

@@ -88,7 +88,8 @@ def bvDivGuard (op : String) (w : Nat) (a b : SMT.Term) : SMT.Term :=
 
 /-- Guard an `Int`/`Nat` division-like operator, which SMT-LIB leaves
 *underspecified* at a zero divisor. Lean pins `x / 0 = 0` and `x % 0 = x`, so we
-emit `(ite (= b 0) zeroVal (op a b))` to make the encoding exact.
+emit `(ite (= b 0) zeroVal (op a b))` to make the encoding exact. A nonzero numeral
+divisor needs no guard.
 
 Unlike `bvDivGuard` this is a *completeness* fix rather than a soundness one: an
 underspecified SMT operator admits Lean's interpretation, so an `unsat` was
@@ -96,6 +97,8 @@ already trustworthy — we merely stop losing provable goals. -/
 def intDivGuard (op : String) (a b : SMT.Term) : SMT.Term :=
   let zeroVal := if op == "mod" then a else (smt| 0)
   let application := SMT.Term.symbApp op #[a, b]
-  (smt| (ite (= $b 0) $zeroVal $application))
+  match b with
+  | .lit (.num (_ + 1)) => application
+  | _ => (smt| (ite (= $b 0) $zeroVal $application))
 
 end Crush

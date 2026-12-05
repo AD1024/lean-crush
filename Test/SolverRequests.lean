@@ -37,7 +37,8 @@ private def expect (label : String) (actual expected : SolverRequest) : IO Unit 
     for mode in [ReconstructMode.auto, .alethe, .core] do
       expect s!"z3 {repr policy} {repr mode}" (request .z3 policy mode) cores
       expect s!"bitwuzla {repr policy} {repr mode}" (request .bitwuzla policy mode) none
-    expect s!"cvc5 {repr policy} auto" (request .cvc5 policy .auto) both
+    -- `auto` starts with a CPC certificate.
+    expect s!"cvc5 {repr policy} auto" (request .cvc5 policy .auto) { both with format := .cpc }
     expect s!"cvc5 {repr policy} alethe" (request .cvc5 policy .alethe) both
     expect s!"cvc5 {repr policy} core" (request .cvc5 policy .core) cores
   expect "no backend" (request .none .reconstruct) none

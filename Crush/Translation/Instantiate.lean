@@ -30,7 +30,7 @@ private def preprocessExprS (e : Expr) : Sym.SymM Expr := do
 /-- Result and diagnostics for bounded ground instantiation. -/
 structure InstantiationReport where
   facts       : Array Fact := #[]
-  /-- A soundly weakened first query containing generated instances but omitting
+  /-- A soundly weakened first query containing generated instances, if any, but omitting
   their quantified templates. This is offered only after reaching a fixpoint:
   a truncated instance set is unlikely to prove the goal and can consume the
   full solver timeout before the complete `facts` query is tried. If this query
@@ -296,6 +296,12 @@ private partial def derivePatternSubstitutions (ty : Expr)
       Sym.SymM (Array Pattern.Substitution) := do
     if binders.isEmpty then return #[]
     let patterns ← collectGroundPatterns openedTy binders
+    -- A pattern that mentions every binder is a trigger on its own. Partial patterns are
+    -- combined only for a template without one: their combinations instantiate it at
+    -- terms the query does not contain.
+    let complete := patterns.filter fun pattern =>
+      binders.all fun binder => Pattern.containsBinder pattern #[binder]
+    let patterns := if complete.isEmpty then patterns else complete
     let empty := Array.replicate binders.size none
     let limit := max budget (binders.size * budget)
     let mut evidence : Array Pattern.PartialSubstitution := #[]
@@ -544,8 +550,10 @@ private def instantiateGroundFactsS (cfg : Config) (facts : Array Fact)
   let exhausted ← exhausted.get
   let generatedFacts ← generatedFacts.get
   let result := facts ++ generatedFacts
+  -- With no instance, the weakened query is the one without the templates: nothing in the
+  -- facts triggers them.
   let groundFacts ←
-    if exhausted || generatedFacts.isEmpty then
+    if exhausted then
       pure none
     else
       let templateSourceSet :=

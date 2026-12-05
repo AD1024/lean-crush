@@ -6,7 +6,7 @@ equalities, bitvectors, datatypes, and higher-order functions.
 - **Higher-order translation:** supports function arguments, partial applications,
   and lambdas through defunctionalization or cvc5's native higher-order mode.
 - **Checked proofs:** reconstructs Lean proofs from unsat cores or replays cvc5's
-  Alethe certificates. Solver trust is explicit and auditable.
+  CPC and Alethe certificates. Solver trust is explicit and auditable.
 - **Extensible translation:** custom lowerings and replay rules use the same
   interfaces as the built-in theories.
 
@@ -17,7 +17,7 @@ configuration reference, and extension APIs.
 
 Use the Lean version in [`lean-toolchain`](lean-toolchain) and install a solver on
 `PATH`: Z3 ≥ 4.15.4 (the default), cvc5 ≥ 1.3.4, or Bitwuzla. cvc5 additionally
-supports Alethe replay and native higher-order solving; Bitwuzla supports a
+supports certificate replay and native higher-order solving; Bitwuzla supports a
 restricted quantifier-free fragment and does not provide proof certificates or
 unsat cores. The package has no third-party Lean dependencies.
 
@@ -88,11 +88,13 @@ theorem checked (x y : Int) (hxy : x = y) (hy : y = 3) : x = 3 := by
 #print axioms checked
 ```
 
-This policy fails if reconstruction cannot produce a checked proof. The default
-reconstruction portfolio can use cvc5's Alethe certificate and an unsat-core
-fallback; Z3 uses core reconstruction. Some goals close with a checked proof
-before SMT even under the default trust policy. Use `#print axioms` to inspect
-dependencies.
+This policy fails if reconstruction cannot produce a checked proof. On cvc5, the
+default reconstruction portfolio replays a CPC certificate, then reconstructs from
+the unsat core, then replays an Alethe certificate; Z3 uses core reconstruction.
+To require certificate replay alone, set `crush.reconstruct` to `"cpc"` or
+`"alethe"` and `crush.reconstruct.fallback` to `false`. Some goals close with a
+checked proof before SMT even under the default trust policy. Use `#print axioms`
+to inspect dependencies.
 
 Checked reconstruction rejects dependencies on `sorryAx` or `Crush.crushSorry`,
 including definitions mentioned in the goal or hypotheses used by a proof.
@@ -132,10 +134,12 @@ its `Lean.Expr`. The RHS can also be a metaprogram. The same syntax supports
 Custom lowerings are part of the trusted translation boundary: their authors
 must preserve the Lean operation's semantics.
 
-Use `register_crush_replay` for custom Alethe term decoding and inference rules,
-and `@[crush_reconstruct]` for core reconstruction lemmas. See
-[Extending lean-crush](https://ad1024.github.io/lean-crush/Extending-lean-crush/)
-and [`Test/AletheExtension.lean`](Test/AletheExtension.lean) for complete examples.
+Use `register_crush_replay` for custom term decoding, `register_replay_rule` for
+CPC and Alethe inference rules, and `@[crush_reconstruct]` for core reconstruction
+lemmas. See
+[Extending lean-crush](https://ad1024.github.io/lean-crush/Extending-lean-crush/),
+[`Test/AletheExtension.lean`](Test/AletheExtension.lean) and
+[`Test/ReplayFormats.lean`](Test/ReplayFormats.lean) for complete examples.
 
 ## Limits
 
@@ -176,18 +180,6 @@ lake build Test         # full dependency-free test suite
 Runnable examples live in [`Test/`](Test/), with verification conditions in
 [`Test/CaseStudies/`](Test/CaseStudies/) and optional Mathlib integration in
 [`MathlibTest/`](MathlibTest/).
-
-Recorded results are in [`BENCHMARKS.md`](BENCHMARKS.md) and the manual's
-[coverage and reconstruction figures](https://ad1024.github.io/lean-crush/Benchmarks/).
-To rerun the experiments (the first run builds the benchmark projects and can take
-hours; `--suites curated` is the smallest suite):
-
-```sh
-bash run-experiments.sh
-```
-
-The [benchmark script guide](scripts/README.md) covers prerequisites, resuming runs,
-plotting, and individual harnesses.
 
 ## Citation
 ```bibtex

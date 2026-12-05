@@ -38,9 +38,7 @@ Read these files in order:
 2. `Crush.lean` for the public modules exported by `import Crush`.
 3. `Crush/Frontend/Tactic.lean` for the actual end-to-end control flow.
 4. `Crush/Frontend/Config.lean` for every supported option and its semantics.
-5. `scripts/README.md` before changing search bounds, instantiation,
-   reconstruction, or query shaping.
-6. The closest file under `Test/` before modifying a subsystem.
+5. The closest file under `Test/` before modifying a subsystem.
 
 The published user documentation is implemented under `Doc/Verso/`. User-visible
 changes must keep the README and Verso manual synchronized.
@@ -60,7 +58,7 @@ changes must keep the README and Verso manual synchronized.
 7. Translate Lean `Expr`s into the typed SMT IR and validate the resulting script.
 8. Run the configured solver under an enforced wall-clock timeout.
 9. On `sat`, report a model; on `unknown`, fail honestly; on `unsat`, trust,
-   replay an Alethe certificate, or reconstruct from the unsat core according to
+   replay a CPC or Alethe certificate, or reconstruct from the unsat core according to
    policy.
 
 Ground instantiation may produce a smaller first query. Only `unsat` is conclusive
@@ -87,18 +85,15 @@ fallback.
 | `Crush/Translation/DefaultLowerings.lean` | Built-in lowerings expressed through the public extension API |
 | `Crush/SMT/` | Typed SMT IR, quotation, checker, printer, S-expressions, result parsing |
 | `Crush/Solver/Process.lean` | Backend commands, process lifetime, timeout, response collection |
-| `Crush/Solver/Alethe*.lean` | cvc5 Alethe parsing, term conversion, and checked step replay |
+| `Crush/Solver/Replay/` | Certificate replay shared by both formats: engine, term decoding, rule registries and handlers |
+| `Crush/Solver/CPC*.lean`, `Crush/Solver/Alethe*.lean` | Parsers and format-specific rules for cvc5's CPC and Alethe certificates |
 | `Crush/Solver/Reconstruct*.lean` | Unsat-core reconstruction, rules, and extension attribute |
 | `Crush/Util/Profile.lean` | Per-phase profiling |
 | `Test/` | Dependency-free core and solver integration tests |
 | `Test/CaseStudies/` | Ported Lean-auto, Loom, Velvet, and Cashmere obligations |
 | `MathlibTest/` | Optional Mathlib integration package |
 | `Doc/Verso/` | Executable user manual and GitHub Pages build |
-| `scripts/` | Corpus and Curated benchmark harnesses |
 | `.github/workflows/` | Core CI and documentation deployment |
-
-`BenchmarkResults/` contains generated measurements. Do not commit benchmark
-output unless the user explicitly requests a recorded result set.
 
 ## Translation Terminology
 
@@ -161,8 +156,7 @@ lowerings representation-compatible.
 - Use `SymM` where a hot loop performs repeated normalization, type inference, or
   definitional equality and can benefit from shared symbolic caches. Do not move
   ordinary one-shot metaprogramming into `SymM` without evidence.
-- Search-bound changes require focused tests and downstream benchmark comparison
-  (`scripts/README.md`).
+- Search-bound changes require focused tests and downstream benchmark comparison.
 
 ### Process and packaging
 
@@ -211,7 +205,7 @@ lowerings representation-compatible.
 | Quantifier instantiation | `Crush/Translation/Instantiate.lean` | `Test/Instantiate.lean`, `Test/Cashmere.lean` |
 | SMT syntax or printing | `Crush/SMT/Syntax.lean`, `Crush/SMT/Quote.lean`, `Crush/SMT/Print.lean`, `Crush/SMT/Check.lean` | `Test/SMTCheck.lean`, `Test/Extension.lean` |
 | Solver lifecycle or backend | `Crush/Solver/Process.lean` | `Test/Smoke.lean`, `Test/Cvc5.lean` |
-| Alethe replay | `Crush/Solver/Alethe*.lean` | `Test/Alethe.lean`, `Test/AletheReplay.lean` |
+| Certificate replay | `Crush/Solver/Replay/`, `Crush/Solver/CPC*.lean`, `Crush/Solver/Alethe*.lean` | `Test/CPCReplay.lean`, `Test/CPCHandlers.lean`, `Test/AletheReplay.lean` |
 | Core reconstruction | `Crush/Solver/Reconstruct*.lean` | `Test/Reconstruct.lean`, `Test/ReconstructHard.lean`, `Test/VelvetReconstruct.lean` |
 | Performance heuristic | Relevant phase plus `Crush/Util/Profile.lean` | Focused test, full suite, corpus benchmarks |
 
@@ -274,10 +268,10 @@ Use `backend = "none"` to inspect translation independently of solver behavior.
 Run the saved script directly with the configured solver when distinguishing a
 translation bug from solver incompleteness.
 
-For search or performance changes, use the benchmark harnesses described in
-`scripts/README.md`. Record solver versions, repository commits, trust mode,
-timeouts, dirty state, coverage, matched-goal latency, and tail latency. A faster
-warm build is not evidence of a faster tactic.
+For search or performance changes, compare on benchmarks and record solver
+versions, repository commits, trust mode, timeouts, dirty state, coverage,
+matched-goal latency, and tail latency. A faster warm build is not evidence of
+a faster tactic.
 
 ## Testing Expectations
 
@@ -285,8 +279,9 @@ warm build is not evidence of a faster tactic.
 - Test both success and sound refusal when a boundary is semantic.
 - Use `crush.trust "reconstruct"` and `#print axioms` when the claim concerns
   checked proof production.
-- Use `crush.reconstruct "alethe"` when a test must prove certificate replay
-  itself succeeded rather than silently falling back to core reconstruction.
+- Use `crush.reconstruct "cpc"` or `"alethe"` with `crush.reconstruct.fallback false`
+  when a test must prove certificate replay itself succeeded rather than silently
+  falling back to core reconstruction.
 - Pin false goals and known gaps with `#guard_msgs(error, substring := true)`.
   Match stable prefixes, not solver-specific model details.
 - Test custom handlers against precedence and sort compatibility, not merely

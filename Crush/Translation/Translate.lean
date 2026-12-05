@@ -1,3 +1,4 @@
+import Crush.Translation.FiniteArrayView
 import Lean
 import Crush.SMT.Syntax
 import Crush.SMT.Quote
@@ -48,6 +49,15 @@ def getNatLit? (e : Expr) : TranslateM (Option Nat) := do
     | .lit (.natVal k) => return some k
     | _ => return none
   | _ => return none
+
+/-- Whether `a ∘ b` is nonlinear (no literal operand) and the configuration asks for
+nonlinear arithmetic to be left uninterpreted. -/
+def abstractsNonlinear (a b : Expr) : TranslateM Bool := do
+  unless (← TranslateM.getConfig).abstractNonlinear do return false
+  let literal (e : Expr) : TranslateM Bool := do
+    return (← instantiateMVars e).consumeMData.nat?.isSome ||
+      (← instantiateMVars e).consumeMData.int?.isSome || e.isAppOfArity ``OfNat.ofNat 3
+  return !(← literal a) && !(← literal b)
 
 /-- Tag of the error raised when a sort or erased argument depends on an SMT-bound
 variable. -/
@@ -129,6 +139,54 @@ def instantiateCtorType (ctor : Name) (levels : List Level) (typeArgs : Array Ex
   unless info.levelParams.length == levels.length do
     throwError "crush: internal — `{ctor}` expects {info.levelParams.length} universe level(s)"
   instantiateForall (info.instantiateTypeLevelParams levels) typeArgs
+
+/-- A total Lean function for field `i` of `ctorName`, so replay can decode the SMT
+selector. A structure-like type uses the projection. Otherwise the other constructors
+map to an arbitrary value, which needs a `Nonempty` field type; SMT leaves a selector
+applied to the wrong constructor unspecified, so any fixed value is a model of it. -/
+def selectorFunction? (indName ctorName : Name) (levels : List Level) (typeArgs : Array Expr)
+    (i : Nat) : MetaM (Option Expr) := do
+  -- Comparing types computed by recursion can unfold them until a runtime limit; the
+  -- local budget turns that into no selector rather than an aborted translation.
+  return (← withLocalBudget <| selector).join
+where
+  selector : MetaM (Option Expr) := do
+    try
+      let indVal ← getConstInfoInduct indName
+      unless indVal.numIndices == 0 do return none
+      let ty := mkAppN (mkConst indName levels) typeArgs
+      withLocalDeclD `x ty fun x => do
+        if indVal.ctors.length == 1 then
+          let proj := Expr.proj indName i x
+          discard <| inferType proj
+          return some (← mkLambdaFVars #[x] proj)
+        let fieldTy? ← forallTelescopeReducing (← instantiateCtorType ctorName levels typeArgs)
+          fun fields _ => do
+            let some field := fields[i]? | return none
+            let fieldTy ← inferType field
+            if fieldTy.hasAnyFVar (fun v => fields.any (·.fvarId! == v)) then return none
+            return some fieldTy
+        let some fieldTy := fieldTy? | return none
+        let u ← getLevel fieldTy
+        let arbitrary ←
+          try
+            let inst ← synthInstance (mkApp (mkConst ``Nonempty [u]) fieldTy)
+            pure (mkApp2 (mkConst ``Classical.ofNonempty [u]) fieldTy inst)
+          catch error =>
+            -- A recursive field may have no instance, but the value in hand has its type.
+            if ← isDefEq fieldTy ty then pure x else throw error
+        let motive ← withLocalDeclD `y ty fun y => mkLambdaFVars #[y] fieldTy
+        let mut minors := #[]
+        for c in indVal.ctors do
+          let minor ← forallTelescopeReducing (← instantiateCtorType c levels typeArgs)
+            fun fields _ =>
+              mkLambdaFVars fields (if c == ctorName then fields[i]! else arbitrary)
+          minors := minors.push minor
+        let body := mkAppN (mkConst (mkCasesOnName indName) (u :: levels))
+          (typeArgs ++ #[motive, x] ++ minors)
+        discard <| inferType body
+        return some (← mkLambdaFVars #[x] body)
+    catch _ => return none
 
 /-- SMT datatypes require a finite constructor tree for every mutually declared sort.
 A Lean inductive may have only recursive constructors and therefore be empty. Keep
@@ -677,9 +735,23 @@ private def partitionDefaultAppArgs (fn : Expr) (args : Array Expr) :
 proofs in the recorded function instead of asking the decoder to infer them again. -/
 private def defaultReplayHead (fn : Expr) (args : Array Expr)
     (positions : Array Nat) : MetaM Expr := do
-  if positions.size == args.size then return fn
+  if positions.size == args.size then return ← explicit (← inferType fn) args.size #[]
   go positions.toList args #[]
 where
+  /-- `fn` with its first `arity` binders explicit: the decoder passes values to explicit
+  binders only, and a value can sit in an implicit position (a structure of types). -/
+  explicit (type : Expr) (arity : Nat) (locals : Array Expr) : MetaM Expr := do
+    match arity with
+    | 0 =>
+      if ← locals.allM fun x => return (← x.fvarId!.getBinderInfo) == .default then return fn
+      return setDefaultBinders locals.size (← mkLambdaFVars locals (mkAppN fn locals))
+    | arity + 1 =>
+      let .forallE name domain body info ← whnf type | return fn
+      withLocalDecl name info domain fun x =>
+        explicit (body.instantiate1 x) arity (locals.push x)
+  setDefaultBinders : Nat → Expr → Expr
+    | n + 1, .lam name domain body _ => .lam name domain (setDefaultBinders n body) .default
+    | _, e => e
   go (positions : List Nat) (args : Array Expr) (locals : Array Expr) : MetaM Expr := do
     match positions with
     | [] => mkLambdaFVars locals (mkAppN fn args)
@@ -983,9 +1055,12 @@ mutual
     | some (_, _, _, name) => return .app (.symb name) #[]
     | none =>
       -- An opaque sort cannot vary with a value binder, and dependent function
-      -- applications cannot use a fixed arrow signature. Refuse unsupported dependent
-      -- types, including fixed instances such as Fin 5; earlier handlers may encode them.
-      if ← isDependentType e then
+      -- applications cannot use a fixed arrow signature. A closed instance such as
+      -- `Fin 5` or `Multiset ℤ` cannot vary, so it gets its own opaque sort (guarded
+      -- like any other carrier that may be empty); every other dependent type is refused.
+      let closedInstance := !e.hasFVar && !e.hasMVar && !e.hasLooseBVars &&
+        !(← whnf e).isForall
+      if ← pure !closedInstance <&&> isDependentType e then
         throwError (MessageData.tagged sortRefusalTag
           m!"crush: cannot translate the dependent type{indentExpr e}\n\
             A dependent type is a type that depends on a value, such as \
@@ -1521,6 +1596,17 @@ mutual
     if !(← declaredFun sentinel) then
       markFunDeclared sentinel
       TranslateM.emitCommand (.declFun sentinel #[] elemSort)
+    -- Replay decodes the record through `FinArrayView`, with `outside` as the padding.
+    if let some u := (← getLevel elem).dec then
+      try
+        let inst ← synthInstance (mkApp (mkConst ``Nonempty [.succ u]) elem)
+        let view (n : Name) := mkApp (mkConst n [u]) elem
+        TranslateM.recordSymbolExpr sortName (view ``FinArrayView)
+        TranslateM.recordSymbolExpr enc.ctor (view ``FinArrayView.mk)
+        TranslateM.recordSymbolExpr enc.lenSel (view ``FinArrayView.len)
+        TranslateM.recordSymbolExpr enc.dataSel (view ``FinArrayView.data)
+        TranslateM.recordSymbolExpr enc.sentinel (mkApp (view ``FinArrayView.outside) inst)
+      catch _ => pure ()
     if ← declDatatypeWF sortName then
       let xName ← TranslateM.freshSymbol "a"
       let iName ← TranslateM.freshSymbol "i"
@@ -1694,6 +1780,11 @@ mutual
               gs := gs.push (selName, fieldTy)
           return (sels, gs, comps)
         ctorDecls := ctorDecls.push { name := ctorSym, selDecls }
+        -- Replay decodes constructor and selector applications through the symbol table.
+        TranslateM.recordSymbolExpr ctorSym (mkAppN (mkConst ctorName levels) typeArgs)
+        for h : i in [0:selDecls.size] do
+          if let some selector ← selectorFunction? m ctorName levels typeArgs i then
+            TranslateM.recordSymbolExpr selDecls[i].1 selector
         wfParts := wfParts.push (ctorSym, guards)
         components := components ++ comps
       dtInfos := dtInfos.push (mSort, 0, { ctors := ctorDecls })
@@ -2384,9 +2475,11 @@ mutual
     | Neg.neg _ _ a =>
       return some (smt| (- $(← emitTerm a)))
     | HDiv.hDiv _ _ _ _ a b =>
+      if ← abstractsNonlinear a b then return none
       -- Match Lean's zero-divisor value rather than leaving SMT division underspecified.
       return some (intDivGuard "div" (← emitTerm a) (← emitTerm b))
     | HMod.hMod _ _ _ _ a b =>
+      if ← abstractsNonlinear a b then return none
       return some (intDivGuard "mod" (← emitTerm a) (← emitTerm b))
     | _ =>
     match_expr e with
@@ -2408,7 +2501,9 @@ mutual
     | Eq _ a b => return some (smt| (= $(← emitTerm a) $(← emitTerm b)))
     | Ne _ a b => return some (smt| (not (= $(← emitTerm a) $(← emitTerm b))))
     | HAdd.hAdd _ _ _ _ a b => return some (smt| (+ $(← emitTerm a) $(← emitTerm b)))
-    | HMul.hMul _ _ _ _ a b => return some (smt| (* $(← emitTerm a) $(← emitTerm b)))
+    | HMul.hMul _ _ _ _ a b =>
+      if ← abstractsNonlinear a b then return none
+      return some (smt| (* $(← emitTerm a) $(← emitTerm b)))
     | HSub.hSub _ _ _ _ a b =>
       -- Nat subtraction truncates at zero; plain SMT subtraction would admit negatives.
       let sa ← emitTerm a
@@ -2450,9 +2545,10 @@ mutual
     | cond _ b t e =>
       return some (smt| (ite $(← emitTerm b) $(← emitTerm t) $(← emitTerm e)))
     | _ =>
+      -- An arrow from a type that is not a proposition is a quantifier whose variable is
+      -- not used: it goes on to the quantifier case below.
       if e.isArrow then
-        let some t ← tryImplication e | return none
-        return some t
+        if let some t ← tryImplication e then return some t
       match e with
       | .forallE _ ty body _ =>
         if (← isProp ty) then
@@ -2735,6 +2831,12 @@ mutual
       typeExprs := partition.types ++ argTypes ++ #[resTy] }
     let hint ← headHint fn
     let name ← TranslateM.symbolForStructural key hint
+    if let some head := fn.constName? then
+      modify fun s => { s with uninterpretedHeads := s.uninterpretedHeads.insert head }
+      -- The instance says which operation a class method is (`List.instAppend` for `++`).
+      for instanceArg in partition.instances do
+        for c in (← instantiateMVars instanceArg).getUsedConstants do
+          modify fun s => { s with uninterpretedHeads := s.uninterpretedHeads.insert c }
     unless (← get).nameToExpr.contains name do
       TranslateM.recordSymbolExpr name
         (← defaultReplayHead fn args partition.valuePositions)

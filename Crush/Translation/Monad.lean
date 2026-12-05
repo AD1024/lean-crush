@@ -1,6 +1,7 @@
 import Lean
 import Crush.SMT.Syntax
 import Crush.Frontend.Config
+import Crush.Util.Budget
 
 /-!
 # The translation monad `TranslateM`
@@ -182,6 +183,9 @@ structure TranslateState where
       Datatype sorts retain their instantiated Lean types. Absence is not an error — a symbol with no recorded term
       simply makes replay decline that step. -/
   nameToExpr : Std.HashMap String Expr := {}
+  /-- Lean constants left uninterpreted: applied as SMT functions without a lowering,
+  handler, or datatype encoding. Their equations are what the solver lacks. -/
+  uninterpretedHeads : Std.HashSet Name := {}
   /-- Name-collision counter: how many times each sanitized base name is taken. -/
   usedNames  : Std.HashMap String Nat := {}
   /-- Requested derived symbol → collision-free allocated symbol. -/
@@ -502,6 +506,37 @@ where
       return mkAppN e.getAppFn args
     | _ => return e
 
+/-- Reduce the closed value arguments of the type applications in `e`, so that
+`Fin N` (with `def N := 5`) and `Fin 5` name one sort: Lean accepts `x = y` between
+them, and two SMT sorts would make that equation ill-sorted. Each argument is reduced
+under a local budget and kept as it is when the budget runs out. Shared subterms are
+visited once. -/
+private partial def reduceClosedValueArgs (e : Expr) : TranslateM Expr := do
+  let (result, _) ← (go e).run {}
+  return result
+where
+  go (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    if let some done := (← get)[e]? then return done
+    let result ← visit e
+    modify fun cache => cache.insert e result
+    return result
+  visit (e : Expr) : StateRefT (Std.HashMap Expr Expr) TranslateM Expr := do
+    Core.checkSystem "crush"
+    match e with
+    | .forallE _ d b _ =>
+      if b.hasLooseBVars then return e
+      return e.updateForallE! (← go d) (← go b)
+    | .app .. =>
+      let args ← e.getAppArgs.mapM fun a => do
+        if a.hasLooseBVars then return a
+        let type? ← try pure (some (← Meta.whnfR (← Meta.inferType a))) catch _ => pure none
+        let some type := type? | return a
+        if type.isSort then return ← go a
+        if a.hasFVar || a.hasMVar || a.isRawNatLit || (← Meta.isProp type) then return a
+        return (← withLocalBudget (Meta.reduce a)).getD a
+      return mkAppN e.getAppFn args
+    | _ => return e
+
 /-- Normalize expression-derived identities before lookup.
 
 All expressions have metavariables instantiated and universe levels normalized.
@@ -522,6 +557,7 @@ private def normalizeStructuralKey (key : StructuralKey) : TranslateM Structural
       let unfolded ← unfoldTypeAliasComponents reduced
       if unfolded == reduced then break
       reduced ← Meta.withReducible <| Meta.reduceAll unfolded
+    reduced ← reduceClosedValueArgs reduced
     let normalized ← Meta.Sym.normalizeLevels reduced
     modify fun s => { s with normalizedTypes := s.normalizedTypes.insert e normalized }
     return normalized

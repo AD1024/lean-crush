@@ -257,6 +257,14 @@ def arrayReplicate : LoweringHandler := fun ctx => do
     if !(← declaredFun dataFn) then
       markFunDeclared dataFn
       TranslateM.emitCommand (.declFun dataFn #[intSort, elemSort] dataSort)
+      -- Replay decodes the function as the contents of `Array.replicate`.
+      if let some u := (← getLevel elem).dec then
+        try
+          let inst ← synthInstance (mkApp (mkConst ``Nonempty [.succ u]) elem)
+          let outside := mkApp2 (mkConst ``FinArrayView.outside [u]) elem inst
+          TranslateM.recordSymbolExpr dataFn
+            (mkApp2 (mkConst ``FinArrayView.replicateData [u]) elem outside)
+        catch _ => pure ()
       let nName ← TranslateM.freshSymbol "n"
       let valueName ← TranslateM.freshSymbol "value"
       let iName ← TranslateM.freshSymbol "i"
@@ -266,9 +274,11 @@ def arrayReplicate : LoweringHandler := fun ctx => do
       let data := SMT.Term.app (.symb dataFn) #[n, v]
       let sentinel := SMT.Term.const encoding.sentinel
       let rhs := (smt| (ite (and (>= $i 0) (< $i $n)) $v $sentinel))
+      let equation := (smt| (= (select $data $i) $rhs))
+      -- A `Nat` value is a nonnegative `Int`: the axiom speaks of those only.
+      let body := if (← whnf elem).isConstOf ``Nat then (smt| (=> (>= $v 0) $equation)) else equation
       TranslateM.emitCommand (.assert (.forallE
-        #[(nName, intSort), (valueName, elemSort), (iName, intSort)]
-        (smt| (= (select $data $i) $rhs))))
+        #[(nName, intSort), (valueName, elemSort), (iName, intSort)] body))
     let data := SMT.Term.app (.symb dataFn) #[slength, svalue]
     return SMT.Term.app (.symb encoding.ctor) #[slength, data]
 
