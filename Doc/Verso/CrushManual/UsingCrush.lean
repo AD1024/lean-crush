@@ -224,8 +224,8 @@ the `with [...]` hints in its local context.
 It cannot accidentally use unrelated hypotheses that the solver did not use.
 Its result, including any auxiliary declarations it creates, is checked by
 Lean's kernel before assignment.
-If an early checked proof or Alethe replay already closes the goal, the core
-finisher is not run.
+If an early checked proof or certificate replay already closes the goal, the
+core finisher is not run.
 
 Use these mechanisms at different scales:
 
@@ -233,9 +233,10 @@ Use these mechanisms at different scales:
 * `using` is a per-call reconstruction procedure.
 * `@[crush_reconstruct]` registers a reusable theorem for core reconstruction
   throughout a module or library.
-* `register_crush_replay` extends step-by-step Alethe certificate replay.
+* `register_crush_replay` and `register_replay_rule` extend step-by-step
+  certificate replay, for Alethe and CPC.
 
-Alethe replay uses only the last mechanism. See
+Certificate replay uses only the last mechanism. See
 {ref "extending-reconstruction"}[core reconstruction rules] and
 {ref "extending-alethe"}[replay extensions] for the persistent APIs.
 
@@ -354,9 +355,10 @@ set_option crush.backend "cvc5"
 set_option crush.trust "reconstruct"
 ```
 
-The default reconstruction mode, `"auto"`, tries Alethe replay and then proves
-the goal from the unsat core with Lean tactics. Use `"alethe"` to require
-certificate replay, or `"core"` for core reconstruction alone. Z3 supports the
+The default reconstruction mode, `"auto"`, replays a CPC certificate, then
+proves the goal from the unsat core with Lean tactics, then replays an Alethe
+certificate. Use `"cpc"` or `"alethe"` with `crush.reconstruct.fallback false`
+to require certificate replay, or `"core"` for core reconstruction alone. Z3 supports the
 core path; Bitwuzla currently supplies neither cores nor certificates.
 
 Checked reconstruction rejects transitive dependencies on `sorryAx` and
@@ -366,11 +368,11 @@ forbidden axiom and the definition that depends on it. A later proof candidate
 without that dependency can still succeed.
 
 `crush.trust "reconstructOrTrust"` allows an axiom-backed fallback with a
-warning, except in strict Alethe mode. When a candidate was rejected for an
+warning, except under strict certificate replay. When a candidate was rejected for an
 admission, the warning reports that dependency instead of a generic search
 failure. Inspect `#print axioms` to audit the
 result. The {ref "configuration-reconstruction"}[configuration reference]
-explains early proofs, strict Alethe behavior, and optional native decision
+explains early proofs, strict replay, and optional native decision
 procedures.
 
 # Complete Integrations

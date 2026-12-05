@@ -154,7 +154,7 @@ For short queries, `crush.trace.script true` or `trace.crush.script true` prints
 the generated script.
 `trace.crush.mono`, `trace.crush.inst`, and `trace.crush.result` expose the main
 decision points without dumping the whole query. Use `trace.crush.replay` to
-identify slow Alethe rules and the replay method selected for each one.
+identify slow replay rules and the replay method selected for each one.
 
 # Reconstruction Fails After Unsat
 %%%
@@ -174,7 +174,7 @@ or a `using` finisher], register a reusable `@[crush_reconstruct]` theorem, or
 split the goal into smaller steps. Core reconstruction needs an unsat core,
 available from Z3 and cvc5.
 
-For Alethe replay, the first failure identifies the layer:
+For certificate replay, the first failure identifies the layer:
 
 * `term-gap`: a certificate term could not be decoded. A custom operator may
   need `register_crush_replay term`; some terms also need evidence such as
@@ -190,7 +190,7 @@ For Alethe replay, the first failure identifies the layer:
 
 See {ref "extending-alethe"}[Extending Alethe Replay] for registration examples.
 If a trusted result is acceptable, choose an explicit
-{ref "using-crush-proof-policy"}[trust policy]; strict Alethe mode never takes
+{ref "using-crush-proof-policy"}[trust policy]; strict certificate replay never takes
 the `"reconstructOrTrust"` fallback.
 
 Do not interpret reconstruction failure as evidence that the goal is false.

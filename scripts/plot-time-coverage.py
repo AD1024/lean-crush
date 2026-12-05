@@ -688,11 +688,29 @@ PHASE_GROUPS = {
     # checked Lean proof, so it is preparation that can finish early rather than
     # recovery of a solver's answer.
     "pre-reconstruct": "pre-process",
+    # A first translation that only finds the constants left uninterpreted, so
+    # that their equations can be added to the facts.
+    "probe": "pre-process",
+    # A VC can be translated and solved more than once: first with nonlinear
+    # terms left uninterpreted, again with the quantified facts kept when their
+    # ground instances were not enough, and last with library equations added.
+    # Each attempt looks for the verdict.
     "translate": "translation",
+    "translate-nonlinear": "translation",
     "translate-fallback": "translation",
+    "translate-library": "translation",
     "solve": "solving",
+    "solve-nonlinear": "solving",
     "solve-fallback": "solving",
+    "solve-library": "solving",
+    # The certificate query and the Alethe query repeat a solved query to get a
+    # proof to replay. A lane that trusts the verdict never runs them, so their
+    # time belongs to reconstruction, not to finding the verdict.
+    "translate-certificate": "reconstruct",
+    "solve-certificate": "reconstruct",
+    "solve-alethe": "reconstruct",
     "replay": "reconstruct",
+    "replay-alethe": "reconstruct",
     "reconstruct": "reconstruct",
 }
 

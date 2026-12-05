@@ -43,6 +43,7 @@ RECONSTRUCTION_ACCEPTED_OUTCOMES = {
     "crush-portfolio": {
         "selected-fact",
         "pre-reconstructed",
+        "cpc-reconstructed",
         "alethe-reconstructed",
         "core-reconstructed",
     },
@@ -213,6 +214,7 @@ def failure_mode(
         elif outcome == "sat":
             candidates.append("solver-sat")
         elif outcome not in {
+            "cpc-reconstructed",
             "alethe-reconstructed",
             "core-reconstructed",
             "pre-reconstructed",
@@ -388,6 +390,7 @@ def normalized_outcome(
             "verified",
             "pre-reconstructed",
             "selected-fact",
+            "cpc-reconstructed",
             "alethe-reconstructed",
             "core-reconstructed",
         }:

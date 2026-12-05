@@ -60,7 +60,7 @@ changes must keep the README and Verso manual synchronized.
 7. Translate Lean `Expr`s into the typed SMT IR and validate the resulting script.
 8. Run the configured solver under an enforced wall-clock timeout.
 9. On `sat`, report a model; on `unknown`, fail honestly; on `unsat`, trust,
-   replay an Alethe certificate, or reconstruct from the unsat core according to
+   replay a CPC or Alethe certificate, or reconstruct from the unsat core according to
    policy.
 
 Ground instantiation may produce a smaller first query. Only `unsat` is conclusive
@@ -87,7 +87,8 @@ fallback.
 | `Crush/Translation/DefaultLowerings.lean` | Built-in lowerings expressed through the public extension API |
 | `Crush/SMT/` | Typed SMT IR, quotation, checker, printer, S-expressions, result parsing |
 | `Crush/Solver/Process.lean` | Backend commands, process lifetime, timeout, response collection |
-| `Crush/Solver/Alethe*.lean` | cvc5 Alethe parsing, term conversion, and checked step replay |
+| `Crush/Solver/Replay/` | Certificate replay shared by both formats: engine, term decoding, rule registries and handlers |
+| `Crush/Solver/CPC*.lean`, `Crush/Solver/Alethe*.lean` | Parsers and format-specific rules for cvc5's CPC and Alethe certificates |
 | `Crush/Solver/Reconstruct*.lean` | Unsat-core reconstruction, rules, and extension attribute |
 | `Crush/Util/Profile.lean` | Per-phase profiling |
 | `Test/` | Dependency-free core and solver integration tests |
@@ -211,7 +212,7 @@ lowerings representation-compatible.
 | Quantifier instantiation | `Crush/Translation/Instantiate.lean` | `Test/Instantiate.lean`, `Test/Cashmere.lean` |
 | SMT syntax or printing | `Crush/SMT/Syntax.lean`, `Crush/SMT/Quote.lean`, `Crush/SMT/Print.lean`, `Crush/SMT/Check.lean` | `Test/SMTCheck.lean`, `Test/Extension.lean` |
 | Solver lifecycle or backend | `Crush/Solver/Process.lean` | `Test/Smoke.lean`, `Test/Cvc5.lean` |
-| Alethe replay | `Crush/Solver/Alethe*.lean` | `Test/Alethe.lean`, `Test/AletheReplay.lean` |
+| Certificate replay | `Crush/Solver/Replay/`, `Crush/Solver/CPC*.lean`, `Crush/Solver/Alethe*.lean` | `Test/CPCReplay.lean`, `Test/CPCHandlers.lean`, `Test/AletheReplay.lean` |
 | Core reconstruction | `Crush/Solver/Reconstruct*.lean` | `Test/Reconstruct.lean`, `Test/ReconstructHard.lean`, `Test/VelvetReconstruct.lean` |
 | Performance heuristic | Relevant phase plus `Crush/Util/Profile.lean` | Focused test, full suite, corpus benchmarks |
 
@@ -285,8 +286,9 @@ warm build is not evidence of a faster tactic.
 - Test both success and sound refusal when a boundary is semantic.
 - Use `crush.trust "reconstruct"` and `#print axioms` when the claim concerns
   checked proof production.
-- Use `crush.reconstruct "alethe"` when a test must prove certificate replay
-  itself succeeded rather than silently falling back to core reconstruction.
+- Use `crush.reconstruct "cpc"` or `"alethe"` with `crush.reconstruct.fallback false`
+  when a test must prove certificate replay itself succeeded rather than silently
+  falling back to core reconstruction.
 - Pin false goals and known gaps with `#guard_msgs(error, substring := true)`.
   Match stable prefixes, not solver-specific model details.
 - Test custom handlers against precedence and sort compatibility, not merely

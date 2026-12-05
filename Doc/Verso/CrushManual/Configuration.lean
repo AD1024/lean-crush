@@ -121,7 +121,8 @@ premise-free local universal rules, eliminates empty inductive types, searches
 for existential witnesses, and tries bounded datatype splitting. Enabling it
 also allows backward application of selected rules with premises to discharge.
 
-The pass runs under every trust policy except checked Alethe-only mode, and
+The pass runs under every trust policy except strict certificate replay
+(`crush.reconstruct.fallback false` with `"alethe"` or `"cpc"`), and
 backend `"none"` bypasses it to ensure script emission. These exceptions apply
 regardless of the rule-search setting. Successful early proofs avoid SMT;
 unsuccessful searches still cost time.
@@ -135,27 +136,34 @@ SMT unchanged; `trace.crush.reconstruct` reports it.
 
 {optionDocs crush.reconstruct}
 
-Use `"auto"` for ordinary checked proofs. `"core"` uses Z3 or cvc5's unsat
-core and Lean finishers; Bitwuzla supplies neither a core nor a certificate, so
-reconstruction then starts from every asserted fact.
-Under `"auto"`, Alethe replay and the kernel check of its proof may together
-use half of the heartbeats left, so the finishers still have the rest when
-replay is slow; `"alethe"` gives replay all of them. The limit is tested
-between kernel checks, not during one.
+Use `"auto"` for ordinary checked proofs. On cvc5 it replays a CPC certificate,
+then tries core-guided reconstruction, then replays an Alethe certificate for the
+same query. `"cpc"` and `"alethe"` replay that format and then fall back to
+core-guided reconstruction. `"core"` uses Z3 or cvc5's unsat core and Lean
+finishers; Bitwuzla supplies neither a core nor a certificate, so reconstruction
+then starts from every asserted fact.
+When a fallback follows, certificate replay and the kernel check of its proof
+may together use three quarters of the heartbeats left, so the finishers still
+have the rest when replay is slow; without a fallback, replay gets all of them.
+The limit is tested between kernel checks, not during one.
 The option is ignored under `crush.trust "trust"`.
+
+{optionDocs crush.reconstruct.fallback}
 
 The configuration also decides what the solver is asked for.
 Under `"trust"`, a query asks for the verdict alone, plus an unsat core when
 `trace.crush.result` is on.
-A reconstructing policy asks for an unsat core, and for cvc5 an Alethe proof
-unless `crush.reconstruct` is `"core"`.
+A reconstructing policy asks for the verdict and an unsat core; on cvc5, unless
+`crush.reconstruct` is `"core"`, it then asks for a certificate of the core facts
+alone.
 Asking for cores and proofs changes solver heuristics, so a goal's verdict or
 time can differ between policies.
 
-With a reconstructing trust policy, `"alethe"` bypasses early proofs and
-requires a replayed cvc5 certificate. It fails on missing certificates or
-replay errors even under `"reconstructOrTrust"`. This makes it useful for
-testing replay extensions.
+With a reconstructing trust policy and `crush.reconstruct.fallback false`,
+`"alethe"` and `"cpc"` bypass early proofs and require a replayed cvc5
+certificate of that format. They fail on missing certificates or replay errors
+even under `"reconstructOrTrust"`. This makes them useful for testing replay
+extensions.
 
 {optionDocs crush.reconstruct.trustBvDecide}
 

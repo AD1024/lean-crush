@@ -139,6 +139,15 @@ crush_lane_reconstruct() {
   esac
 }
 
+# `crush.reconstruct "alethe"` falls back to core reconstruction by default; the strict
+# Alethe lane turns that off so it counts certificate replay alone.
+crush_lane_fallback() {
+  case "$1" in
+    crush-alethe) printf 'false\n' ;;
+    *) printf 'true\n' ;;
+  esac
+}
+
 CRUSH_LANES=()
 if is_true "$RUN_CRUSH"; then
   for mode in $CRUSH_MODES; do
@@ -397,6 +406,7 @@ EOF
   elif is_crush_lane "$backend"; then
     trust="$(crush_lane_trust "$backend")"
     reconstruct="$(crush_lane_reconstruct "$backend")"
+    fallback="$(crush_lane_fallback "$backend")"
     cat >> "$output" <<EOF
 
 macro "#plean_bench_pverify " name:ident : command =>
@@ -405,6 +415,7 @@ macro "#plean_bench_pverify " name:ident : command =>
     set_option crush.timeout $TIMEOUT in
     set_option crush.trust "$trust" in
     set_option crush.reconstruct "$reconstruct" in
+    set_option crush.reconstruct.fallback $fallback in
     set_option crush.inst.fuel $CRUSH_INST_FUEL in
     set_option crush.profile $CRUSH_PROFILE in
     set_option crush.profile.machine true in

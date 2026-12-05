@@ -147,13 +147,20 @@ example {α β γ : Type}
 /-! ## `Option.orElse` with a λ (`Inductive.lean`): refused bare, closed with unfold
 
 `Option.orElse x (fun _ => none) = x` is true, but the identity *is* `orElse`'s
-definition. Bare, `orElse` is uninterpreted with no defining axiom, so `crush` finds a
-model where the sides differ and declines (sound — lean-auto flags this too); `u[…]`
-supplies the equation and it closes (the analogue of lean-auto's `d[Option.orElse]`). -/
+definition. To the solver, `orElse` is uninterpreted with no defining axiom, so it finds a
+model where the sides differ and `crush` declines (sound — lean-auto flags this too);
+`u[…]` supplies the equation and it closes (the analogue of lean-auto's
+`d[Option.orElse]`). By default the checked pre-SMT pass closes it first, by splitting `x`
+and simplifying each case. -/
 
--- Bare: sound refusal, pinned so a (only-possible-unsoundly) regression fails the build.
+example {α : Type} (x : Option α) :
+    Option.orElse x (fun _ => Option.none) = x := by crush
+
+-- The solver alone: a refusal, pinned so that a query proving it without the equation
+-- fails the build.
 /-- error: crush: could not prove the goal -/
 #guard_msgs(error, substring := true) in
+set_option crush.preReconstruct.heartbeats 1 in
 example {α : Type} (x : Option α) :
     Option.orElse x (fun _ => Option.none) = x := by crush
 
