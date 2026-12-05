@@ -143,6 +143,12 @@ example : ∃ _ : Fin 0, True := by
 example (p : Fin 0 → Prop) : ∃ x, p x := by
   crush
 
+-- Closed instances that Lean identifies have one sort, so `x = y` is well sorted.
+def finSize : Nat := 5
+example (x : Fin finSize) (y : Fin 5) (h : x = y) : y = x := by crush
+set_option crush.trust "reconstruct" in
+example (f : Fin 5 → Int) (x : Fin finSize) (h : f x = 1) : f x > 0 := by crush
+
 -- A dependent function from the context, applied to a value: `c 0` has type `β 0`.
 /-- error: crush: cannot translate the dependent type -/
 #guard_msgs(error, substring := true) in

@@ -165,4 +165,10 @@ example (x : Tup 3) (h : x.1 = 5) : x.1 + 1 = 6 := by crush
 example (x y : Tup 3) (h1 : x.1 = y.1) (h2 : x.2 = y.2) : x = y := by crush
 example (x y : ArrT 2) (h : x = y) : y.size = x.size := by crush
 
+-- A recursive type under a constructor with several cases. Decoding a selector compares
+-- field types, which can unfold `LstT k` until a runtime limit; that comparison has a
+-- local budget, so the deep type stays opaque and the goal is proved.
+def LstT : Nat → Type | 0 => Nat | n + 1 => List (LstT n)
+example (f : LstT (fib 22) → Nat) (x : LstT (fib 22)) (h : f x = 1) : f x + 1 = 2 := by crush
+
 end TypeAliasSorts

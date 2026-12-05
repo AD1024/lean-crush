@@ -658,15 +658,21 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
   -- appears, so only meaning the solver would otherwise lack is added.
   let collected ←
     if cfg.autoUnfold && !hints.only && cfg.backend != .none then do
-      let heads ← try
+      -- The added facts are optional: an error or a runtime limit here leaves them out.
+      let saved ← saveState
+      let automatic? ← tryCatchRuntimeEx (do
           let (_, probeSt) ← prof.time "probe"
             (buildScript cfg collected.facts (levelParams := some (← callerLevelParams goal)))
-          pure probeSt.uninterpretedHeads.toArray
-        catch _ => pure #[]
-      if heads.isEmpty then pure collected
-      else
-        let (autoFacts, rewrites) ←
-          automaticEquationFacts heads collected.facts hints.excludedConstants
+          let heads := probeSt.uninterpretedHeads.toArray
+          if heads.isEmpty then return none
+          return some (← automaticEquationFacts heads collected.facts hints.excludedConstants))
+        fun e => do
+          trace[crush] "automatic equations skipped: {e.toMessageData}"
+          saved.restore
+          return none
+      match automatic? with
+      | none => pure collected
+      | some (autoFacts, rewrites) =>
         let (goalFacts, others) := collected.facts.partition (·.negated)
         pure { collected with
           facts := others ++ autoFacts ++ goalFacts
@@ -847,9 +853,10 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
       -- Certify the core: re-translate the core facts and the negated goal, and ask for
       -- a certificate of that smaller query. Without one, replay declines and the core
       -- of the solving query still guides reconstruction.
-      let (certSt, coreIds, proofSexps, complete, certScript) ← do
+      -- `coreUnproved`: the query on the core did not return `unsat`, so it has no certificate.
+      let (certSt, coreIds, proofSexps, complete, certScript, coreUnproved) ← do
         if !certify || coreSexp.isNone then
-          pure (st, coreIds, proofSexps, complete, script)
+          pure (st, coreIds, proofSexps, complete, script, false)
         else
           let coreDescrs : Std.HashSet String := coreIds.foldl (init := {}) fun acc id =>
             match st.facts[id]? with
@@ -868,10 +875,10 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
               trace[crush.result] "certified the core of {coreFacts.size} fact(s)"
               let certIds :=
                 if certCore.isSome then unsatCoreFactIds certCore else coreSt.facts.map (·.id)
-              pure (coreSt, certIds, certProof, certComplete, coreScript)
+              pure (coreSt, certIds, certProof, certComplete, coreScript, false)
             | _ =>
               trace[crush.result] "the core query did not return `unsat`; no certificate"
-              pure (st, coreIds, #[], false, script)
+              pure (st, coreIds, #[], false, script, true)
       st := certSt
       script := certScript
       let coreProofs := coreHypotheses st coreIds
@@ -900,6 +907,9 @@ private def runCrushCore (goal : MVarId) (cfg : Config) (hints : Hints)
         let detail : MessageData :=
           if let some reason := Replay.proofError? proofSexps then
             m!"cvc5 did not emit {article} {name} certificate: {reason}"
+          else if coreUnproved then
+            m!"the query on the unsat core did not return `unsat`, so cvc5 gave no {name} \
+              certificate"
           else if proofSexps.isEmpty && !complete then
             m!"cvc5 reported `unsat`, but the call's deadline passed while it was printing \
               the {name} certificate; increase `crush.timeout`"
@@ -1069,7 +1079,8 @@ def runCrush (goal : MVarId) (cfg : Config) (hints : Hints := {})
     (reconstructionFinisher? : Option (TSyntax `tactic) := none)
     (snapshot? : Option KernelCheckSnapshot := none) : TacticM Unit := do
   let snapshot ← snapshot?.getDM KernelCheckSnapshot.capture
-  let goal ← openFunctionEquation goal
+  -- Backend `none` leaves the goal open, so it keeps the goal as written.
+  let goal ← if cfg.backend == .none then pure goal else openFunctionEquation goal
   let some closedBy ← runCrushCore goal cfg hints reconstructionHints
       reconstructionFinisher? snapshot | return
   unless hints.excluded.isEmpty do

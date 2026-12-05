@@ -177,7 +177,7 @@ def ReplayFailure.toMessageData (failure : ReplayFailure) : MessageData :=
     | none, none => m!""
   let term :=
     match failure.term with
-    | some term => m!"; certificate term: {term}"
+    | some term => m!"; certificate term: {term.toStringBounded}"
     | none => m!""
   m!"{failure.kind.label}{location}: {failure.detail}{term}"
 
@@ -2178,9 +2178,15 @@ where
           else pure none
       let structuralProof : Option StepProof ← match structural with
       | some (proof, method) => do
-        let proof ← validateProofCandidate target proof
-          (validated := premiseProofs.map (·.proof) ++ scopedProofs)
-        pure (some { proof, method })
+        -- A structural proof that does not check falls through to the rule handlers.
+        let saved ← saveState
+        try
+          let proof ← validateProofCandidate target proof
+            (validated := premiseProofs.map (·.proof) ++ scopedProofs)
+          pure (some { proof, method })
+        catch _ =>
+          saved.restore
+          pure none
       | none =>
         pure none
       let proof? : Option StepProof ← match structuralProof with

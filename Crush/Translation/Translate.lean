@@ -146,42 +146,47 @@ map to an arbitrary value, which needs a `Nonempty` field type; SMT leaves a sel
 applied to the wrong constructor unspecified, so any fixed value is a model of it. -/
 def selectorFunction? (indName ctorName : Name) (levels : List Level) (typeArgs : Array Expr)
     (i : Nat) : MetaM (Option Expr) := do
-  try
-    let indVal ← getConstInfoInduct indName
-    unless indVal.numIndices == 0 do return none
-    let ty := mkAppN (mkConst indName levels) typeArgs
-    withLocalDeclD `x ty fun x => do
-      if indVal.ctors.length == 1 then
-        let proj := Expr.proj indName i x
-        discard <| inferType proj
-        return some (← mkLambdaFVars #[x] proj)
-      let fieldTy? ← forallTelescopeReducing (← instantiateCtorType ctorName levels typeArgs)
-        fun fields _ => do
-          let some field := fields[i]? | return none
-          let fieldTy ← inferType field
-          if fieldTy.hasAnyFVar (fun v => fields.any (·.fvarId! == v)) then return none
-          return some fieldTy
-      let some fieldTy := fieldTy? | return none
-      let u ← getLevel fieldTy
-      let arbitrary ←
-        try
-          let inst ← synthInstance (mkApp (mkConst ``Nonempty [u]) fieldTy)
-          pure (mkApp2 (mkConst ``Classical.ofNonempty [u]) fieldTy inst)
-        catch error =>
-          -- A recursive field may have no instance, but the value in hand has its type.
-          if ← isDefEq fieldTy ty then pure x else throw error
-      let motive ← withLocalDeclD `y ty fun y => mkLambdaFVars #[y] fieldTy
-      let mut minors := #[]
-      for c in indVal.ctors do
-        let minor ← forallTelescopeReducing (← instantiateCtorType c levels typeArgs)
-          fun fields _ =>
-            mkLambdaFVars fields (if c == ctorName then fields[i]! else arbitrary)
-        minors := minors.push minor
-      let body := mkAppN (mkConst (mkCasesOnName indName) (u :: levels))
-        (typeArgs ++ #[motive, x] ++ minors)
-      discard <| inferType body
-      return some (← mkLambdaFVars #[x] body)
-  catch _ => return none
+  -- Comparing types computed by recursion can unfold them until a runtime limit; the
+  -- local budget turns that into no selector rather than an aborted translation.
+  return (← withLocalBudget <| selector).join
+where
+  selector : MetaM (Option Expr) := do
+    try
+      let indVal ← getConstInfoInduct indName
+      unless indVal.numIndices == 0 do return none
+      let ty := mkAppN (mkConst indName levels) typeArgs
+      withLocalDeclD `x ty fun x => do
+        if indVal.ctors.length == 1 then
+          let proj := Expr.proj indName i x
+          discard <| inferType proj
+          return some (← mkLambdaFVars #[x] proj)
+        let fieldTy? ← forallTelescopeReducing (← instantiateCtorType ctorName levels typeArgs)
+          fun fields _ => do
+            let some field := fields[i]? | return none
+            let fieldTy ← inferType field
+            if fieldTy.hasAnyFVar (fun v => fields.any (·.fvarId! == v)) then return none
+            return some fieldTy
+        let some fieldTy := fieldTy? | return none
+        let u ← getLevel fieldTy
+        let arbitrary ←
+          try
+            let inst ← synthInstance (mkApp (mkConst ``Nonempty [u]) fieldTy)
+            pure (mkApp2 (mkConst ``Classical.ofNonempty [u]) fieldTy inst)
+          catch error =>
+            -- A recursive field may have no instance, but the value in hand has its type.
+            if ← isDefEq fieldTy ty then pure x else throw error
+        let motive ← withLocalDeclD `y ty fun y => mkLambdaFVars #[y] fieldTy
+        let mut minors := #[]
+        for c in indVal.ctors do
+          let minor ← forallTelescopeReducing (← instantiateCtorType c levels typeArgs)
+            fun fields _ =>
+              mkLambdaFVars fields (if c == ctorName then fields[i]! else arbitrary)
+          minors := minors.push minor
+        let body := mkAppN (mkConst (mkCasesOnName indName) (u :: levels))
+          (typeArgs ++ #[motive, x] ++ minors)
+        discard <| inferType body
+        return some (← mkLambdaFVars #[x] body)
+    catch _ => return none
 
 /-- SMT datatypes require a finite constructor tree for every mutually declared sort.
 A Lean inductive may have only recursive constructors and therefore be empty. Keep
@@ -2828,6 +2833,10 @@ mutual
     let name ← TranslateM.symbolForStructural key hint
     if let some head := fn.constName? then
       modify fun s => { s with uninterpretedHeads := s.uninterpretedHeads.insert head }
+      -- The instance says which operation a class method is (`List.instAppend` for `++`).
+      for instanceArg in partition.instances do
+        for c in (← instantiateMVars instanceArg).getUsedConstants do
+          modify fun s => { s with uninterpretedHeads := s.uninterpretedHeads.insert c }
     unless (← get).nameToExpr.contains name do
       TranslateM.recordSymbolExpr name
         (← defaultReplayHead fn args partition.valuePositions)

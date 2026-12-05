@@ -15,6 +15,11 @@ open Lean Meta Elab Tactic
 /-- Skeletons with more atoms are left to the general tactics. -/
 private def maxSkeletonAtoms : Nat := 16
 
+/-- Connectives visited before a skeleton counts as too large. Formulas share subterms,
+and the walk visits a shared one once per occurrence, so this bounds a walk that could
+otherwise be exponential in the formula's size. -/
+private def maxSkeletonConnectives : Nat := 100000
+
 private structure Skeleton where
   atoms : Array Expr := #[]
   /-- `Decidable` instances of `ite` conditions, with the index of their condition atom. -/
@@ -60,6 +65,9 @@ private def operands? (depth : Nat) (e : Expr) : MetaM (Option (Array (Expr × N
 
 /-- Collect the atoms of `e` explored to `depth`. -/
 private partial def collect (depth : Nat) (e : Expr) : StateT Skeleton MetaM Unit := do
+  -- Past either limit the skeleton is rejected anyway.
+  let s ← get
+  if s.atoms.size > maxSkeletonAtoms || s.connectives > maxSkeletonConnectives then return
   let e := e.consumeMData
   match ← operands? depth e with
   | some operands =>
@@ -161,7 +169,8 @@ private def proveBySkeletonCore (goal : MVarId) (decide : TSyntax `tactic) : Tac
     let mut previous : Array Expr := #[]
     for depth in skeletonDepths do
       let (_, skeleton) ← (pieces.forM (collect depth)).run {}
-      if skeleton.atoms.size > maxSkeletonAtoms then return false
+      if skeleton.atoms.size > maxSkeletonAtoms ||
+          skeleton.connectives > maxSkeletonConnectives then return false
       if skeleton.connectives == 0 || skeleton.atoms == previous then continue
       previous := skeleton.atoms
       let saved ← saveState

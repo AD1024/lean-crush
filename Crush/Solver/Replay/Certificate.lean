@@ -109,6 +109,8 @@ private structure FeatureCollector where
   indexedSet       : Std.HashSet String := {}
   sorts            : Array String := #[]
   sortSet          : Std.HashSet String := {}
+  /-- Lists already visited: a shared subterm is inventoried once. -/
+  seen             : Std.HashSet Sexp := {}
 
 private def FeatureCollector.addOperator
     (collector : FeatureCollector) (name : String) : FeatureCollector :=
@@ -153,6 +155,8 @@ private partial def collectTermFeatures
   match term with
   | .atom _ | .str _ => collector
   | .list parts =>
+    if collector.seen.contains term then collector else
+    let collector := { collector with seen := collector.seen.insert term }
     match parts[0]? with
     | none => collector
     | some (Sexp.list ident) =>

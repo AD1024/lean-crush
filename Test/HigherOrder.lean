@@ -297,4 +297,11 @@ theorem church_tower {α : Type}
     mul three (add two (add three three)) = mul three (mul two (add two two)) := by
   crush [hadd, hmul, htwo, hthree]
 
+-- Backend `none` emits the script and leaves the goal as it was.
+/-- info: crush: backend is `none` -/
+#guard_msgs(info, substring := true) in
+example (f g : Int → Int) (h : ∀ x, f x = g x) : f = g := by
+  set_option crush.backend "none" in crush
+  funext x; exact h x
+
 end FunctionEquationGoal

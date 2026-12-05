@@ -271,7 +271,7 @@ def collectFactsWithRewrite (goal : MVarId) (hints : Hints := {})
 
 /-- Equations for the constants a translation left uninterpreted (`heads`): those of
 local definitions, followed transitively, and the library facts of `libraryTheory`.
-Returns the new optional facts and the local equations, which also normalize facts.
+Returns the new optional facts and rewrite lemmas for normalization (none yet).
 All are `deferred` to a last query (see `runCrush`): extra quantified equations can slow
 the solver on goals that never needed them. -/
 def automaticEquationFacts (heads : Array Name) (existing : Array Fact)

@@ -29,6 +29,10 @@ theorem length_nil (l : List Nat) (h : l = []) : 0 = l.length := by crush
 theorem filter_sum_empty (arr : Array Nat) :
     0 = (Array.filter (fun x => decide (x % 2 = 0)) (arr.extract 0 0)).sum := by crush
 
+-- `++` is keyed by its instance: `List.cons_append` and `List.length_append` are added.
+theorem length_of_append (xs ys : List Int) (h : xs.length = 2) (h2 : ys.length = 3) :
+    (xs ++ ys).length = 5 := by crush
+
 -- Interpreting a definition does not make a false goal provable.
 /-- error: crush: could not prove the goal -/
 #guard_msgs(error, substring := true) in
